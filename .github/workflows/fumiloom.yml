@@ -1,0 +1,63 @@
+name: FumiLoom E2E
+
+on:
+  push:
+    paths:
+      - '.github/workflows/fumiloom.yml'
+      - 'scripts/test-fumiloom-browser.py'
+      - 'tests/fumiloom.rs'
+      - 'src/converter/**'
+      - 'src/commands/convert.rs'
+      - 'src/application/settings_view.rs'
+      - 'src/setting_info.rs'
+      - 'src/web/**'
+      - 'Cargo.*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  epub:
+    # Same-repository branches already run on push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify and unpack FumiLoom and EPUBCheck
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o fumiloom.zip https://github.com/geekjapan/FumiLoom/releases/download/v0.1.0/fumiloom-0.1.0-linux-amd64.zip
+          curl -fsSL --retry 3 -o epubcheck.zip https://github.com/w3c/epubcheck/releases/download/v5.3.0/epubcheck-5.3.0.zip
+          echo "7a2711a3d6597258032a963db7e3f8e7e099df05599020d6f49b9bbe4ff125ed  fumiloom.zip" | sha256sum -c -
+          echo "6c07e68584b2e2ce2f89fe06e1246dfead3eb36b46b340e7d93524f29dcff6c5  epubcheck.zip" | sha256sum -c -
+          unzip -q fumiloom.zip -d fumiloom-cli
+          unzip -q epubcheck.zip
+          chmod +x fumiloom-cli/fumiloom
+          ./fumiloom-cli/fumiloom version
+          echo "$RUNNER_TEMP/fumiloom-cli" >> "$GITHUB_PATH"
+      - name: Test the real CLI and failure handling
+        run: cargo test --locked --test fumiloom -- --include-ignored
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: browser-actions/setup-firefox@v1
+        id: firefox
+      - run: python -m pip install selenium==4.52.0
+      - name: Verify Native Web on YAML and SQLite with EPUBCheck
+        env:
+          FIREFOX_BINARY: ${{ steps.firefox.outputs.firefox-path }}
+        run: python scripts/test-fumiloom-browser.py "$RUNNER_TEMP/epubcheck-5.3.0/epubcheck.jar"
