@@ -12,9 +12,12 @@ If dependency versions change, regenerate both notices:
 ```sh
 # Regenerate on Linux (or WSL), matching CI exactly — cargo-about's license
 # block ordering is platform-dependent, and output generated on Windows does
-# NOT match the file the Ubuntu CI job produces. Do NOT add --offline: the CI
-# command has no --offline and resolves license text from `cargo fetch`'d
-# crate sources, which yields a different block order than the vendored path.
+# NOT match the file the Ubuntu CI job produces. Run `cargo fetch --locked`
+# first (exactly like CI) and do NOT add `--offline`: without the freshly
+# extracted crate sources the scan silently degrades into a different
+# grouping/order, producing a diff that can never pass CI. If even that
+# still differs, take the CI job's regenerated files as authoritative
+# instead of fighting the local environment.
 
 # GPL side: explicitly enable Lite for native binaries. about.toml also scans
 # the wasm32 Worker. Both AozoraEpub3_Lite and the Worker are GPL-3.0-only.
@@ -68,7 +71,7 @@ the time of this audit.
 
 | Dependency | Version req | License |
 | --- | --- | --- |
-| aozora_epub3_lite (`lite` feature only) | ^0.1.6 | GPL-3.0-only |
+| aozora_epub3_lite (`lite` feature only) | ^0.2.0 | GPL-3.0-only |
 | argon2 | ^0.6 | MIT OR Apache-2.0 |
 | async-compression | ^0.4 | MIT OR Apache-2.0 |
 | async_zip | ^0.0.19 | MIT |
@@ -96,20 +99,21 @@ the time of this audit.
 | image | ^0.25 | MIT OR Apache-2.0 |
 | image-webp | ^0.2.4 | MIT OR Apache-2.0 |
 | indicatif | ^0.18 | MIT |
+| jpeg-encoder | ^0.7.1 | (MIT OR Apache-2.0) AND IJG |
 | lettre | ^0.11 | MIT |
 | libc | ^0.2 | MIT OR Apache-2.0 |
-| mailparse (dev) | ^0.18 | 0BSD |
+| mailparse (dev) | ^0.19 | 0BSD |
 | miniz_oxide | ^0.9 | MIT OR Zlib OR Apache-2.0 |
 | open | ^5 | MIT |
 | parking_lot | ^0.13 | MIT OR Apache-2.0 |
-| pest | ^2.8 | MIT OR Apache-2.0 |
-| pest_derive | ^2.8 | MIT OR Apache-2.0 |
+| pest | ^2.9 | MIT OR Apache-2.0 |
+| pest_derive | ^2.9 | MIT OR Apache-2.0 |
 | png | ^0.18 | MIT OR Apache-2.0 |
 | psl | ^2.1.241 | MIT/Apache-2.0 |
 | regex | ^1 | MIT OR Apache-2.0 |
 | reqwest | ^0.13 | MIT OR Apache-2.0 |
-| rusqlite | ^0.41 | MIT |
-| saphyr-parser | ^0.3.4 | MIT OR Apache-2.0 |
+| rusqlite | ^0.43 | MIT |
+| saphyr-parser | ^0.4 | MIT OR Apache-2.0 |
 | serde | ^1 | MIT OR Apache-2.0 |
 | serde_json | ^1.0.154 | MIT OR Apache-2.0 |
 | serde_json (build) | ^1 | MIT OR Apache-2.0 |
@@ -118,7 +122,7 @@ the time of this audit.
 | sha2 (build) | ^0.11 | MIT OR Apache-2.0 |
 | sha3 (build) | ^0.12 | MIT OR Apache-2.0 |
 | shell-words | ^1.1 | MIT/Apache-2.0 |
-| similar | ^3.1 | Apache-2.0 |
+| similar | ^3.2 | Apache-2.0 |
 | socket2 | ^0.6 | MIT OR Apache-2.0 |
 | subtle | ^2.6 | BSD-3-Clause |
 | tempfile | ^3.27 | MIT OR Apache-2.0 |
@@ -126,14 +130,14 @@ the time of this audit.
 | tokio | ^1 | MIT |
 | tracing | ^0.1 | MIT |
 | tracing-subscriber | ^0.3 | MIT |
-| tray-icon (Windows) | ^0.26 | MIT OR Apache-2.0 |
+| tray-icon (Windows) | ^0.27 | MIT OR Apache-2.0 |
 | tungstenite | ^0.30 | MIT OR Apache-2.0 |
 | ua_generator | ^0.5 | MIT |
 | unicode-normalization | ^0.1 | MIT OR Apache-2.0 |
 | url | ^2 | MIT OR Apache-2.0 |
 | uuid | ^1 | MIT OR Apache-2.0 |
-| windows-sys (Windows) | ^0.61 | MIT OR Apache-2.0 |
-| zip | ^9.1 | MIT |
+| windows-sys (Windows) | ^0.101 | MIT OR Apache-2.0 |
+| zip | ^9.9 | MIT |
 
 
 ## 4. Cargo dependency license overview
@@ -146,14 +150,15 @@ dependency).
 
 | License | Used by |
 | --- | ---: |
-| MIT License | 357 |
+| MIT License | 366 |
 | Unicode License v3 | 20 |
-| Apache License 2.0 | 12 |
+| Apache License 2.0 | 13 |
 | BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License | 8 |
 | BSD 2-Clause &quot;Simplified&quot; License | 3 |
 | BSD Zero Clause License | 2 |
 | GNU General Public License v3.0 only | 2 |
 | zlib License | 2 |
+| Independent JPEG Group License | 1 |
 
 
 ## 5. Cargo dependency license texts
@@ -161,7 +166,7 @@ dependency).
 ### BSD Zero Clause License (`0BSD`)
 
 Used by:
-- mailparse 0.18.0
+- mailparse 0.19.0
 - quoted_printable 0.5.2
 
 ```text
@@ -1463,11 +1468,12 @@ Apache License
 ### Apache License 2.0 (`Apache-2.0`)
 
 Used by:
+- constant_time_eq 0.6.2
 - ryu 1.0.23
 - sync_wrapper 1.0.2
-- worker-macros 0.8.7
-- worker-sys 0.8.7
-- worker 0.8.7
+- worker-macros 0.9.0
+- worker-sys 0.9.0
+- worker 0.9.0
 
 ```text
 Apache License
@@ -1549,7 +1555,7 @@ limitations under the License.
 ### BSD 2-Clause &quot;Simplified&quot; License (`BSD-2-Clause`)
 
 Used by:
-- narou_rs 0.6.13
+- narou_rs 0.7.1
 
 ```text
 BSD 2-Clause License
@@ -1582,8 +1588,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### BSD 2-Clause &quot;Simplified&quot; License (`BSD-2-Clause`)
 
 Used by:
-- narou_relay 0.6.0
-- narou_transfer_wasm 0.6.12
+- narou_relay 0.7.1
+- narou_transfer_wasm 0.7.1
 
 ```text
 Copyright (c) <year> <owner> 
@@ -1818,8 +1824,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### GNU General Public License v3.0 only (`GPL-3.0-only`)
 
 Used by:
-- aozora_epub3_lite 0.1.6
-- narou_worker 0.6.13
+- aozora_epub3_lite 0.2.0
+- narou_worker 0.7.1
 
 ```text
 GNU GENERAL PUBLIC LICENSE
@@ -2054,6 +2060,53 @@ The hypothetical commands `show w' and `show c' should show the appropriate part
 You should also get your employer (if you work as a programmer) or school, if any, to sign a “copyright disclaimer” for the program, if necessary. For more information on this, and how to apply and follow the GNU GPL, see <https://www.gnu.org/licenses/>.
 
 The GNU General Public License does not permit incorporating your program into proprietary programs. If your program is a subroutine library, you may consider it more useful to permit linking proprietary applications with the library. If this is what you want to do, use the GNU Lesser General Public License instead of this License. But first, please read <https://www.gnu.org/philosophy/why-not-lgpl.html>.
+
+```
+
+### Independent JPEG Group License (`IJG`)
+
+Used by:
+- jpeg-encoder 0.7.1
+
+```text
+Independent JPEG Group License
+
+LEGAL ISSUES
+
+In plain English:
+
+1. We don't promise that this software works. (But if you find any bugs, please let us know!)
+2. You can use this software for whatever you want. You don't have to pay us.
+3. You may not pretend that you wrote this software. If you use it in a program, you must acknowledge somewhere in your documentation that you've used the IJG code.
+
+In legalese:
+
+The authors make NO WARRANTY or representation, either express or implied, with respect to this software, its quality, accuracy, merchantability, or fitness for a particular purpose. This software is provided "AS IS", and you, its user, assume the entire risk as to its quality and accuracy.
+
+This software is copyright (C) 1991-1998, Thomas G. Lane. All Rights Reserved except as specified below.
+
+Permission is hereby granted to use, copy, modify, and distribute this software (or portions thereof) for any purpose, without fee, subject to these conditions:
+
+     (1) If any part of the source code for this software is distributed, then this README file must be included, with this copyright and no-warranty notice unaltered; and any additions, deletions, or changes to the original files must be clearly indicated in accompanying documentation.
+     (2) If only executable code is distributed, then the accompanying documentation must state that "this software is based in part on the work of the Independent JPEG Group".
+     (3) Permission for use of this software is granted only if the user accepts full responsibility for any undesirable consequences; the authors accept NO LIABILITY for damages of any kind.
+
+These conditions apply to any software derived from or based on the IJG code, not just to the unmodified library. If you use our work, you ought to acknowledge us.
+
+Permission is NOT granted for the use of any IJG author's name or company name in advertising or publicity relating to this software or products derived from it. This software may be referred to only as "the Independent JPEG Group's software".
+
+We specifically permit and encourage the use of this software as the basis of commercial products, provided that all warranty or liability claims are assumed by the product vendor.
+
+ansi2knr.c is included in this distribution by permission of L. Peter Deutsch, sole proprietor of its copyright holder, Aladdin Enterprises of Menlo Park, CA. ansi2knr.c is NOT covered by the above copyright and conditions, but instead by the usual distribution terms of the Free Software Foundation; principally, that you must include source code if you redistribute it. (See the file ansi2knr.c for full details.) However, since ansi2knr.c is not needed as part of any program generated from the IJG code, this does not limit you more than the foregoing paragraphs do.
+
+The Unix configuration script "configure" was produced with GNU Autoconf. It is copyright by the Free Software Foundation but is freely distributable. The same holds for its supporting scripts (config.guess, config.sub, ltconfig, ltmain.sh). Another support script, install-sh, is copyright by M.I.T. but is also freely distributable.
+
+It appears that the arithmetic coding option of the JPEG spec is covered by patents owned by IBM, AT&T, and Mitsubishi. Hence arithmetic coding cannot legally be used without obtaining one or more licenses. For this reason, support for arithmetic coding has been removed from the free JPEG software. (Since arithmetic coding provides only a marginal gain over the unpatented Huffman mode, it is unlikely that very many implementations will support it.) So far as we are aware, there are no patent restrictions on the remaining code.
+
+The IJG distribution formerly included code to read and write GIF files. To avoid entanglement with the Unisys LZW patent, GIF reading support has been removed altogether, and the GIF writer has been simplified to produce "uncompressed GIFs". This technique does not use the LZW algorithm; the resulting GIF files are larger than usual, but are readable by all standard GIF decoders.
+
+We are required to state that
+     "The Graphics Interchange Format(c) is the Copyright property of CompuServe Incorporated. GIF(sm) is a Service Mark property of CompuServe Incorporated."
 
 ```
 
@@ -2663,8 +2716,8 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- libsqlite3-sys 0.39.1
-- rusqlite 0.41.1
+- libsqlite3-sys 0.40.0
+- rusqlite 0.43.0
 
 ```text
 Copyright (c) 2014 The rusqlite developers
@@ -4931,6 +4984,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 - chacha20 0.10.2
 - chacha20poly1305 0.11.0
+- zeroize_derive 1.5.0
 
 ```text
 Copyright (c) 2019-2026 The RustCrypto Project Developers
@@ -5265,6 +5319,39 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
+```
+
+### MIT License (`MIT`)
+
+Used by:
+- jpeg-encoder 0.7.1
+
+```text
+Copyright (c) 2021 Volker Ströbel <volkerstroebel@mysurdity.de>
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 ```
 
 ### MIT License (`MIT`)
@@ -6478,8 +6565,8 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- muda 0.21.2
-- tray-icon 0.26.1
+- muda 0.22.0
+- tray-icon 0.27.0
 
 ```text
 MIT License
@@ -6600,7 +6687,7 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- sqlite-wasm-rs 0.6.2
+- sqlite-wasm-rs 0.6.3
 
 ```text
 MIT License
@@ -6648,15 +6735,22 @@ Used by:
 - objc2 0.6.5
 - parse-zoneinfo 0.4.1
 - rsqlite-vfs 0.2.0
-- saphyr-parser 0.3.4
+- saphyr-parser 0.4.1
 - windows-core 0.62.2
 - windows-implement 0.60.2
 - windows-interface 0.59.3
+- windows-link 0.101.0
 - windows-link 0.2.1
 - windows-registry 0.6.1
 - windows-result 0.4.1
 - windows-strings 0.5.1
+- windows-sys 0.101.0
+- windows-sys 0.52.0
 - windows-sys 0.61.2
+- windows-targets 0.52.6
+- windows_aarch64_msvc 0.52.6
+- windows_x86_64_gnu 0.52.6
+- windows_x86_64_msvc 0.52.6
 
 ```text
 MIT License
@@ -7106,7 +7200,7 @@ THE SOFTWARE.
 
 Used by:
 - tracing-core 0.1.36
-- zip 9.3.0
+- zip 9.9.0
 
 ```text
 The MIT License (MIT)

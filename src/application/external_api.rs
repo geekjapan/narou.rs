@@ -19,6 +19,7 @@
 //!   (どのバーチャル小説にも入っていない元の小説だけ)。
 
 use super::novel_access::NovelReadScope;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -34,9 +35,9 @@ use crate::application::settings::SettingsService;
 use crate::db::NovelRecord;
 use crate::downloader::{SectionFile, SubtitleInfo, TocObject};
 use crate::hidden::HiddenState;
-use crate::platform::repository::{FreezeReadMode, record_is_frozen};
+use crate::platform::repository::{FreezeReadMode, NovelMetadataPage, record_is_frozen};
 use crate::platform::{
-    NovelFilter, NovelId, NovelSort, NovelSortKey, PlatformFuture, PlatformService, SearchField,
+    NovelFilter, NovelId, NovelQuery, NovelSort, NovelSortKey, PlatformFuture, PlatformService, SearchField,
     SearchTerm,
 };
 use crate::virtual_novel::VirtualNovelMembers;
@@ -145,8 +146,13 @@ pub struct ExternalListRequest {
     pub author: Option<String>,
     /// サイト名 (完全一致)。
     pub site: Option<String>,
-    /// タグ (完全一致)。
-    pub tag: Option<String>,
+    /// タグの完全一致 (大文字小文字を区別)。繰り返し指定は AND、
+    /// 1 つの値の中の `|` 区切りは OR (`tag=a&tag=b|c` は
+    /// `a AND (b OR c)`)。`tag=a` 1 件は従来と同じ完全一致 1 件。
+    pub tag_groups: Vec<Vec<String>>,
+    /// 除外するタグ (完全一致)。いずれかを持つ作品は返さない。
+    /// `not_tag` の繰り返しと `|` 区切りはすべて除外対象へ平たく足される。
+    pub not_tags: Vec<String>,
     /// ncode (完全一致)。
     pub ncode: Option<String>,
     /// 属性タグ (`小説` / `漫画`)。
@@ -196,7 +202,18 @@ impl ExternalListRequest {
                 "title" => request.title = non_empty(value),
                 "author" => request.author = non_empty(value),
                 "site" | "sitename" => request.site = non_empty(value),
-                "tag" => request.tag = non_empty(value),
+                "tag" => {
+                    // 繰り返しは AND、`|` 区切りは OR。空の候補だけの指定は
+                    // 無視する (既定の絞り込み無しと同じ)。
+                    let alternatives = tag_alternatives(value);
+                    if !alternatives.is_empty() {
+                        request.tag_groups.push(alternatives);
+                    }
+                }
+                "not_tag" | "tag_not" | "exclude_tag" => {
+                    // 繰り返しも `|` 区切りも、除外対象へ平たく足す。
+                    request.not_tags.extend(tag_alternatives(value));
+                }
                 "ncode" => request.ncode = non_empty(value),
                 "attribute" | "attribute_tag" => request.attribute = non_empty(value),
                 "novel_type" | "type" => {
@@ -248,6 +265,8 @@ impl ExternalListRequest {
     ) -> NovelFilter {
         let mut filter = NovelFilter {
             frozen_ids: Some(frozen_ids.clone()),
+            tag_groups: self.tag_groups.clone(),
+            exclude_tags: self.not_tags.clone(),
             ..NovelFilter::default()
         };
 
@@ -267,9 +286,6 @@ impl ExternalListRequest {
         }
         if let Some(site) = &self.site {
             filter.site = Some(site.clone());
-        }
-        if let Some(tag) = &self.tag {
-            filter.tag = Some(tag.clone());
         }
         if let Some(ncode) = &self.ncode {
             filter.ncode = Some(ncode.clone());
@@ -316,6 +332,31 @@ impl ExternalListRequest {
         }
         filter
     }
+
+    /// Build a page query using the same filter rules on every runtime.
+    pub fn query(
+        &self,
+        hidden: Option<&HiddenState>,
+        frozen_ids: &HashSet<i64>,
+        members: &VirtualNovelMembers,
+        attribute_tags_enabled: bool,
+    ) -> NovelQuery {
+        let mut filter = self.build_filter(frozen_ids, members, attribute_tags_enabled);
+        if !self.include_hidden && let Some(hidden) = hidden {
+            let mut hidden_filter = NovelFilter::default();
+            hidden.apply_to_filter(&mut hidden_filter);
+            filter.exclude_ids.extend(hidden_filter.exclude_ids);
+            filter.exclude_tags.extend(hidden_filter.exclude_tags);
+            filter.exclude_authors = hidden_filter.exclude_authors;
+            filter.exclude_sites = hidden_filter.exclude_sites;
+        }
+        filter.terms.extend(LibraryService::search_terms(self.search.as_deref()));
+        let sort = NovelSort {
+            key: self.sort.unwrap_or(NovelSortKey::Id),
+            reverse: self.descending,
+        };
+        NovelQuery::page(filter, sort, self.offset, self.limit.unwrap_or(usize::MAX))
+    }
 }
 
 /// バーチャル小説の所属を読み出すポート。
@@ -352,6 +393,15 @@ pub struct ExternalApiInfo {
     pub access_client_secret: Option<String>,
 }
 
+/// Buffered metadata reads may use a primary snapshot instead of retaining
+/// content leases. Check each selected namespace within that same snapshot.
+pub trait ExternalMetadataSource: PlatformService {
+    fn list<'a>(&'a self, request: &'a ExternalListRequest)
+        -> PlatformFuture<'a, Result<ExternalList, ApplicationError>>;
+    fn novel(&self, id: i64) -> PlatformFuture<'_, Result<ExternalNovel, ApplicationError>>;
+    fn tags(&self) -> PlatformFuture<'_, Result<Vec<ExternalTag>, ApplicationError>>;
+}
+
 /// 外部 API のサービス本体。
 pub struct ExternalApiService {
     library: Arc<LibraryService>,
@@ -359,6 +409,7 @@ pub struct ExternalApiService {
     settings: Arc<SettingsService>,
     virtual_novels: Arc<dyn VirtualNovelDirectory>,
     api_tokens: ApiTokenService,
+    metadata: Option<Arc<dyn ExternalMetadataSource>>,
 }
 
 impl ExternalApiService {
@@ -375,7 +426,13 @@ impl ExternalApiService {
             settings,
             virtual_novels,
             api_tokens,
+            metadata: None,
         }
+    }
+
+    pub fn with_metadata(mut self, metadata: Arc<dyn ExternalMetadataSource>) -> Self {
+        self.metadata = Some(metadata);
+        self
     }
 
     /// One logical read operation's lazy admission; the HTTP boundary owns
@@ -385,8 +442,8 @@ impl ExternalApiService {
     }
 
     /// Bearer トークンを必須にするか。
-    pub async fn require_token(&self) -> bool {
-        self.settings
+    pub async fn require_token(settings: &SettingsService) -> bool {
+        settings
             .get(REQUIRE_TOKEN_SETTING)
             .await
             .ok()
@@ -405,14 +462,7 @@ impl ExternalApiService {
         access_client_id: Option<String>,
         access_client_secret: Option<String>,
     ) -> Result<ExternalApiInfo, ApplicationError> {
-        let require_token = self
-            .settings
-            .get(REQUIRE_TOKEN_SETTING)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|value| crate::setting_core::setting_bool_value(&value))
-            .unwrap_or(true);
+        let require_token = Self::require_token(&self.settings).await;
         let tokens = self
             .api_tokens
             .infos()
@@ -434,6 +484,9 @@ impl ExternalApiService {
         request: &ExternalListRequest,
         hidden: Option<HiddenState>,
     ) -> Result<ExternalList, ApplicationError> {
+        if let Some(metadata) = &self.metadata {
+            return metadata.list(request).await;
+        }
         let members = self
             .virtual_novels
             .members()
@@ -442,35 +495,13 @@ impl ExternalApiService {
         let frozen_ids = self.library.frozen_ids().await?;
         let attribute_tags_enabled = attribute_tags::enabled(&self.settings).await;
 
-        let mut filter = request.build_filter(&frozen_ids, &members, attribute_tags_enabled);
-        // hidden の除外 ID は上書きで入るので、バーチャル小説の除外より先に
-        // 適用してから足す (順序を逆にすると除外 ID が消える)。
-        if !request.include_hidden
-            && let Some(hidden) = &hidden
-        {
-            let mut hidden_filter = NovelFilter::default();
-            hidden.apply_to_filter(&mut hidden_filter);
-            filter.exclude_ids.extend(hidden_filter.exclude_ids);
-            filter.exclude_tags.extend(hidden_filter.exclude_tags);
-            filter.exclude_authors.extend(hidden_filter.exclude_authors);
-            filter.exclude_sites.extend(hidden_filter.exclude_sites);
-        }
-        // 自由検索は型付き条件と同じ AND 条件で足す。
-        if let Some(search) = request.search.as_deref() {
-            let search_filter = self.library.build_filter_with_ids(Some(search), &frozen_ids);
-            filter.terms.extend(search_filter.terms);
-        }
-
-        let sort = NovelSort {
-            key: request.sort.unwrap_or(NovelSortKey::Id),
-            reverse: request.descending,
-        };
+        let query = request.query(hidden.as_ref(), &frozen_ids, &members, attribute_tags_enabled);
         // 無制限 (`limit=all` / `limit=0`) は `usize::MAX` を渡す。
         // ページングの切り出しはリポジトリ側の責務 (native は
         // `skip(offset).take(limit)`、D1 は SQL の LIMIT/OFFSET)。
         let (records_total, records_filtered, records) = self
             .library
-            .list_records(filter, sort, request.offset, request.limit)
+            .list_records(query.filter, query.sort, request.offset, request.limit)
             .await?;
 
         // The replica page is discovery only: every returned row is re-read
@@ -496,46 +527,22 @@ impl ExternalApiService {
             *record = current;
         }
         let related_titles = self.related_titles(scope, &members, &records).await?;
-        let mut novels: Vec<ExternalNovel> = records
-            .iter()
-            .map(|record| {
-                let owner = members.owner_of(record.id);
-                let parent_title = owner.and_then(|owner_id| related_titles.get(&owner_id).cloned());
-                self.novel_row(
-                    record,
-                    &frozen_ids,
-                    owner,
-                    parent_title,
-                    attribute_tags_enabled,
-                )
-            })
-            .collect();
-        // バーチャル小説の行には、まとめられているメンバーを載せる。
-        for novel in &mut novels {
-            let Some(member_ids) = members.get(novel.id) else {
-                continue;
-            };
-            let member_ids = member_ids.to_vec();
-            novel.virtual_novel = Some(self.virtual_novel_info(
-                novel.id,
-                &records,
-                &member_ids,
-                &related_titles,
-            ));
-        }
-        self.validate_membership(scope, &members, records.iter().map(|record| record.id)).await?;
-
-        Ok(ExternalList {
-            records_total,
-            records_filtered,
-            offset: request.offset,
-            limit: request.limit,
-            novels,
-        })
+        let list = ExternalList::from_snapshot(
+            request,
+            NovelMetadataPage { records_total, records_filtered, records, frozen_ids },
+            &members,
+            &related_titles,
+            attribute_tags_enabled,
+        );
+        self.validate_membership(scope, &members, list.novels.iter().map(|novel| novel.id)).await?;
+        Ok(list)
     }
 
     /// 1 件の作品情報。
     pub async fn novel(&self, scope: &mut NovelReadScope, id: i64) -> Result<ExternalNovel, ApplicationError> {
+        if let Some(metadata) = &self.metadata {
+            return metadata.novel(id).await;
+        }
         let frozen_ids = self.library.frozen_ids().await?;
         let attribute_tags_enabled = attribute_tags::enabled(&self.settings).await;
         let record = self
@@ -548,7 +555,7 @@ impl ExternalApiService {
         let owner = members.owner_of(id);
         let parent_title = self.parent_title(scope, owner).await?;
         self.validate_membership(scope, &members, std::iter::once(id)).await?;
-        Ok(self.novel_row(
+        Ok(ExternalNovel::from_record(
             &record,
             &frozen_ids,
             owner,
@@ -718,6 +725,9 @@ impl ExternalApiService {
 
     /// タグの一覧 (名前と使用数)。
     pub async fn tags(&self, scope: &mut NovelReadScope) -> Result<Vec<ExternalTag>, ApplicationError> {
+        if let Some(metadata) = &self.metadata {
+            return metadata.tags().await;
+        }
         let records = self.library.records().await?;
         let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
         for record in self.content.read_discovered_records(scope, &records).await? {
@@ -783,30 +793,6 @@ impl ExternalApiService {
         Ok(titles)
     }
 
-    fn virtual_novel_info(
-        &self,
-        id: i64,
-        records: &[NovelRecord],
-        member_ids: &[i64],
-        related_titles: &std::collections::HashMap<i64, String>,
-    ) -> ExternalVirtualNovel {
-        let title = records
-            .iter()
-            .find(|record| record.id == id)
-            .map(|record| record.title.clone())
-            .unwrap_or_default();
-        ExternalVirtualNovel {
-            id,
-            title,
-            members: member_ids
-                .iter()
-                .map(|member_id| ExternalVirtualMember {
-                    id: *member_id,
-                    title: related_titles.get(member_id).cloned().unwrap_or_default(),
-                })
-                .collect(),
-        }
-    }
 
     async fn validate_membership(
         &self,
@@ -824,11 +810,12 @@ impl ExternalApiService {
         }
         Ok(())
     }
+}
 
-    fn novel_row(
-        &self,
+impl ExternalNovel {
+    pub fn from_record(
         record: &NovelRecord,
-        frozen_ids: &std::collections::HashSet<i64>,
+        frozen_ids: &HashSet<i64>,
         owner: Option<i64>,
         parent_title: Option<String>,
         attribute_tags_enabled: bool,
@@ -938,6 +925,43 @@ pub struct ExternalList {
 }
 
 impl ExternalList {
+    pub fn from_snapshot(
+        request: &ExternalListRequest,
+        page: NovelMetadataPage,
+        members: &VirtualNovelMembers,
+        related_titles: &HashMap<i64, String>,
+        attribute_tags_enabled: bool,
+    ) -> Self {
+        let novels = page.records.iter().map(|record| {
+            let owner = members.owner_of(record.id);
+            let mut novel = ExternalNovel::from_record(
+                record,
+                &page.frozen_ids,
+                owner,
+                owner.and_then(|id| related_titles.get(&id).cloned()),
+                attribute_tags_enabled,
+            );
+            if let Some(member_ids) = members.get(novel.id) {
+                novel.virtual_novel = Some(ExternalVirtualNovel {
+                    id: novel.id,
+                    title: novel.title.clone(),
+                    members: member_ids.iter().map(|&id| ExternalVirtualMember {
+                        id,
+                        title: related_titles.get(&id).cloned().unwrap_or_default(),
+                    }).collect(),
+                });
+            }
+            novel
+        }).collect();
+        Self {
+            records_total: page.records_total,
+            records_filtered: page.records_filtered,
+            offset: request.offset,
+            limit: request.limit,
+            novels,
+        }
+    }
+
     /// JSON 用の文書。
     pub fn to_json(&self) -> Value {
         json!({
@@ -1242,6 +1266,19 @@ fn status_text(record: &NovelRecord, frozen: bool) -> String {
     status.join(", ")
 }
 
+/// `|` 区切りのタグ候補を OR 集合へ分ける。タグ名に `|` 自体は使えない。
+/// 空白だけの候補は落とし、集合の中の重複は除く。
+fn tag_alternatives(value: &str) -> Vec<String> {
+    let mut alternatives: Vec<String> = Vec::new();
+    for alternative in value.split('|') {
+        let tag = alternative.trim();
+        if !tag.is_empty() && !alternatives.iter().any(|known| known == tag) {
+            alternatives.push(tag.to_string());
+        }
+    }
+    alternatives
+}
+
 fn invalid(message: String) -> ApplicationError {
     ApplicationError::InvalidRequest(message)
 }
@@ -1349,6 +1386,47 @@ mod tests {
     }
 
     #[test]
+    fn repeated_tag_params_are_anded_and_pipe_alternatives_are_ored() {
+        let request = ExternalListRequest::from_pairs(&pairs(&[
+            ("tag", "sf"),
+            ("tag", "ファンタジー|恋愛"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            request.tag_groups,
+            vec![
+                vec!["sf".to_string()],
+                vec!["ファンタジー".to_string(), "恋愛".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn not_tag_flattens_repeats_and_alternatives() {
+        let request = ExternalListRequest::from_pairs(&pairs(&[
+            ("not_tag", "r15|r18"),
+            ("not_tag", "r15"),
+            ("exclude_tag", "404"),
+        ]))
+        .unwrap();
+        assert!(request.not_tags.contains(&"r15".to_string()));
+        assert!(request.not_tags.contains(&"r18".to_string()));
+        assert!(request.not_tags.contains(&"404".to_string()));
+    }
+
+    #[test]
+    fn empty_tag_alternatives_are_dropped() {
+        let request = ExternalListRequest::from_pairs(&pairs(&[("tag", "  |  ")])).unwrap();
+        assert!(request.tag_groups.is_empty());
+        // 前後の空白は除き、候補内の重複は 1 つにする。
+        let request = ExternalListRequest::from_pairs(&pairs(&[("tag", " sf |sf| 恋愛 ")])).unwrap();
+        assert_eq!(
+            request.tag_groups,
+            vec![vec!["sf".to_string(), "恋愛".to_string()]]
+        );
+    }
+
+    #[test]
     fn the_limit_all_means_no_limit() {
         let request = ExternalListRequest::from_pairs(&pairs(&[("limit", "all")])).unwrap();
         assert_eq!(request.limit, None);
@@ -1416,5 +1494,71 @@ mod tests {
         ] {
             assert_eq!(http_error(&ApplicationError::Platform(message.into())), expected);
         }
+    }
+
+    struct FixedMetadataTags;
+
+    impl ExternalMetadataSource for FixedMetadataTags {
+        fn list<'a>(
+            &'a self,
+            _request: &'a ExternalListRequest,
+        ) -> PlatformFuture<'a, Result<ExternalList, ApplicationError>> {
+            Box::pin(async { Err(ApplicationError::NotFound("list is not under test".into())) })
+        }
+        fn novel(&self, _id: i64) -> PlatformFuture<'_, Result<ExternalNovel, ApplicationError>> {
+            Box::pin(async { Err(ApplicationError::NotFound("novel is not under test".into())) })
+        }
+        fn tags(&self) -> PlatformFuture<'_, Result<Vec<ExternalTag>, ApplicationError>> {
+            Box::pin(async {
+                Ok(vec![ExternalTag { name: "お気に入り".to_string(), count: 51 }])
+            })
+        }
+    }
+
+    fn tags_service(metadata: bool) -> ExternalApiService {
+        let novels = Arc::new(crate::platform::mocks::MemoryNovelRepository::new());
+        let objects = Arc::new(crate::platform::mocks::MemoryObjectStore::new());
+        let library = Arc::new(LibraryService::new(
+            novels.clone(),
+            Arc::new(crate::platform::SystemClock),
+            Arc::new(crate::application::SystemFreezeStore),
+            Arc::new(crate::application::EmptySiteTimezoneProvider),
+        ));
+        let content = Arc::new(NovelContentService::new(novels, objects));
+        let settings = Arc::new(SettingsService::new(Arc::new(
+            crate::application::MemorySettingsStore::default(),
+        )));
+        let api_tokens =
+            ApiTokenService::new(Arc::new(crate::application::MemoryApiTokenStore::new(Vec::new())));
+        let service = ExternalApiService::new(
+            library,
+            content,
+            settings,
+            Arc::new(EmptyVirtualNovelDirectory),
+            api_tokens,
+        );
+        if metadata {
+            service.with_metadata(Arc::new(FixedMetadataTags))
+        } else {
+            service
+        }
+    }
+
+    #[test]
+    fn tags_route_through_the_metadata_source_when_configured() {
+        let service = tags_service(true);
+        let mut scope = service.read_scope("test-tags");
+        let tags = futures::executor::block_on(service.tags(&mut scope)).unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "お気に入り");
+        assert_eq!(tags[0].count, 51);
+    }
+
+    #[test]
+    fn tags_fall_back_to_the_content_path_without_a_metadata_source() {
+        let service = tags_service(false);
+        let mut scope = service.read_scope("test-tags");
+        let tags = futures::executor::block_on(service.tags(&mut scope)).unwrap();
+        assert!(tags.is_empty());
     }
 }

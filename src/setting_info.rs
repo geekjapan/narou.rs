@@ -112,6 +112,10 @@ pub fn tab_for_setting(name: &str) -> Option<&'static str> {
         | "convert.add-dc-subject-to-epub"
         | "convert.dc-subject-exclude-tags"
         | "convert.rotate-image"
+        | "convert.image-compress"
+        | "convert.image-jpeg-quality"
+        | "convert.image-max-width"
+        | "convert.image-max-height"
         | "send.without-freeze"
         | "convert.section-cache"
         | "convert.keep-txt"
@@ -140,6 +144,7 @@ pub fn tab_for_setting(name: &str) -> Option<&'static str> {
         | "download.narou-api.user-agent"
         | "download.use-subdirectory"
         | "download.relay-sites"
+        | "download.browser-token"
         | "download.choices-of-digest-options"
         | "send.backup-bookmark"
         | "multiple-delimiter"
@@ -787,6 +792,34 @@ pub fn setting_variables() -> SettingVariables {
             ),
         ),
         (
+            "convert.image-compress",
+            vis(
+                VarType::Boolean,
+                "EPUB 変換時に挿絵を圧縮する (既定 false)。透過の無い PNG / BMP / WebP は JPEG に変換し、JPEG は再圧縮して元より小さい場合だけ採用する (AozoraEpub3_Lite v0.1.7 の ImageCompress 相当)。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く。Java 版 AozoraEpub3.jar は JPEG 変換の機能を持たないが、インストール先の AozoraEpub3.ini で ResizeW/ResizeH=1 と ResizeNumW/ResizeNumH を設定すれば超過画像の縮小で容量を減らせる",
+            ),
+        ),
+        (
+            "convert.image-jpeg-quality",
+            vis(
+                VarType::Integer,
+                "挿絵の JPEG 品質 (1〜100、既定 80)。AozoraEpub3 の JpegQuality 相当。convert.image-compress の JPEG 変換・再圧縮と、変換系画像処理 (回転・余白カット等) の再エンコードに使う。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く",
+            ),
+        ),
+        (
+            "convert.image-max-width",
+            vis(
+                VarType::Integer,
+                "挿絵の横幅上限ピクセル数 (0 で制限なし、既定 0)。超えた画像は縮小される (AozoraEpub3 の ResizeW/ResizeNumW 相当)。圧縮とは独立に効く。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く",
+            ),
+        ),
+        (
+            "convert.image-max-height",
+            vis(
+                VarType::Integer,
+                "挿絵の縦幅上限ピクセル数 (0 で制限なし、既定 0)。超えた画像は縮小される (AozoraEpub3 の ResizeH/ResizeNumH 相当)。圧縮とは独立に効く。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く",
+            ),
+        ),
+        (
             "sqlite.mirror-files",
             vis(
                 VarType::Boolean,
@@ -905,6 +938,18 @@ pub fn setting_variables() -> SettingVariables {
                     "none: リレーを使わない\n",
                     "ホスト名をカンマ区切り: そのサイト (サブドメイン含む) だけ失敗時にリレーを試す\n",
                     "force:<ホスト名>: 直接取得せず最初からリレー経由にする (検証用の一時切替)"
+                ),
+            ),
+        ),
+        (
+            "download.browser-token",
+            vis(
+                VarType::Boolean,
+                concat!(
+                    "サイトのブラウザ確認 (AWS WAF 等) でトークンを自動取得して再試行する (Native のみ)。\n",
+                    "同梱の narou_rs_login と Chromium 系ブラウザが必要。Linux の画面なし環境では ",
+                    "xvfb-run があれば仮想ディスプレイ上で自動起動します (CAPTCHA は自動処理しません)。\n",
+                    "環境変数 NAROU_RS_BROWSER_TOKEN が設定されている場合は環境変数が優先されます。"
                 ),
             ),
         ),
