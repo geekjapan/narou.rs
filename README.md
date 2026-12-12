@@ -124,7 +124,7 @@ cd narou.rs
 cargo build --locked --bin narou_rs
 ```
 
-配布版と同じ構成の `narou/` フォルダを作る場合は、Node.js と rustup を用意します。初回はブラウザ用の転送モジュールに必要な `wasm-bindgen-cli` を `Cargo.lock` に合わせて導入します。
+初回のビルドで `transfer WASM artifacts unavailable` と表示されても、CLI での EPUB 変換は利用できます。ブラウザで ZIP を転送する場合や配布版と同じ構成の `narou/` フォルダを作る場合は、Node.js と rustup を用意します。次の手順で `Cargo.lock` に対応した `wasm-bindgen-cli` を導入し、転送モジュールを含めてビルドします。
 
 ```powershell
 node scripts/build-transfer-wasm.mjs --install-bindgen
@@ -266,7 +266,7 @@ narou_rs list
 narou_rs convert 1 --no-open
 ```
 
-エンジンはユーザー共通の設定で、`narou_rs setting convert.epub-engine=auto` で既定に戻せます。環境変数 `NAROU_RS_EPUB_ENGINE` に有効な値があればそちらが優先されます。作品をダウンロードせずに試す方法や Web UI での設定は [FumiLoom 連携ガイド](docs/fumiloom.md) を参照してください。
+`device` と `convert.epub-engine` は蔵書ごとに保存されます。エンジンを既定に戻すには、対象の蔵書で `narou_rs setting convert.epub-engine=auto` を実行します。環境変数 `NAROU_RS_EPUB_ENGINE` に有効な値があればそちらが優先されます。作品をダウンロードせずに試す方法や Web UI での設定は [FumiLoom 連携ガイド](docs/fumiloom.md) を参照してください。
 
 ### Web UI
 

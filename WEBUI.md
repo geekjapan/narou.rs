@@ -942,7 +942,7 @@ Global タブの `self-update.variant` セレクトで、アップデート時�
 3. 「Global」の `convert.epub-engine` で「FumiLoom (epub / reader / ibooks)」を選び、設定を保存します。再読み込み後も選択が残ります。
 4. 一覧で作品を選び「Convert」を実行します。コンソールで「変換処理完了」と成功件数を確認します。タグの埋め込みは「EPUBファイルを出力しました」の後に行われる場合があります。
 
-エンジンの設定は CLI と共有します。サーバーの環境変数 `NAROU_RS_EPUB_ENGINE` に有効な値がある場合は保存値より優先されます。既定は「自動 (外部があれば外部)」です。Cloudflare Workers では FumiLoom を選択できません。
+「Global」タブにある `convert.epub-engine` の保存先は蔵書ごとのローカル設定です。同じ蔵書の CLI と Web UI で設定を共有します。サーバーの環境変数 `NAROU_RS_EPUB_ENGINE` に有効な値がある場合は保存値より優先されます。既定は「自動 (外部があれば外部)」です。Cloudflare Workers では FumiLoom を選択できません。
 
 ---
 

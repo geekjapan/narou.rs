@@ -33,7 +33,7 @@ narou_rs convert input.txt --no-open -o book.txt
 ## 設定の範囲と戻し方
 
 - `device` は蔵書ごとの設定です。端末を変更すると関連設定も変わるため、既存の蔵書では `narou_rs setting device` で現在値を確認してください。
-- `convert.epub-engine` はユーザー共通の設定です。`narou_rs setting convert.epub-engine=auto` で既定に戻せます。`auto` では外部 AozoraEpub3 を優先し、なければ組み込みの Lite を使います。どちらも利用できない場合はエラーになります。
+- `convert.epub-engine` も蔵書ごとに保存されます。対象の蔵書で `narou_rs setting convert.epub-engine=auto` を実行すると既定に戻せます。`auto` では外部 AozoraEpub3 を優先し、なければ組み込みの Lite を使います。どちらも利用できない場合はエラーになります。
 - 一度だけ選びたい場合は、対応端末を設定した上で、bash などで `NAROU_RS_EPUB_ENGINE=fumiloom narou_rs convert 1 --no-open` と実行します。有効な環境変数が保存値より優先されます。
 - [ネイティブ Web UI](../WEBUI.md#85-epub-エンジンの選択) では「オプション」→「環境設定」の「一般」で端末を確認し、「Global」で `convert.epub-engine` に「FumiLoom (epub / reader / ibooks)」を選んで保存します。作品一覧に戻り、対象を選択して「Convert」を実行します。
 
@@ -79,6 +79,8 @@ fumiloom validate sample.txt --from aozora --strict --diagnostics-format json --
 v0.1.1 の [`--web-novel`](https://github.com/geekjapan/FumiLoom/blob/v0.1.1/docs/WEB_NOVEL.md) は明示指定で有効になる。FumiLoom 単体で連載例に表紙注記を追加してこのオプションを指定すると、表紙に `cover-image`、前後書きに `preface` と `afterword`、区切り線に `hr` が付いた。柱とページ中央の代替表示には警告が出る。narou.rs からの呼び出しではこのオプションを指定していない。
 
 ### 変換後の確認
+
+上記の [テキスト変換例](#テキストで試す) を YAML と SQLite で実行し、書名・著者・ルビを確認した。各保存形式で同じユーザーの蔵書を 2 つ作り、一方でエンジンを `fumiloom` から `auto` に戻しても、他方の `native` が変わらないことを確認した。環境変数による一時的な切り替えでも保存値は変わらなかった。
 
 ```sh
 cargo test --locked --test fumiloom -- --include-ignored

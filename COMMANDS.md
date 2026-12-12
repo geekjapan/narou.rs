@@ -683,6 +683,7 @@ narou setting name         # 読み取り
 | `convert.no-open` | boolean | 変換後にフォルダを開かない |
 | `convert.inspect` | boolean | 常に調査ログ表示 |
 | `convert.multi-device` | multiple | 複数端末同時変換 |
+| `convert.epub-engine` | select | [EPUB エンジン](README.md#epub-エンジンの選択)。`auto`（既定） / `external` / `lite` / `native` / `fumiloom`。Web UI の「Global」タブからも蔵書ごとに設定可能 |
 | `convert.filename-to-ncode` | boolean | 出力ファイル名にNコード使用 |
 | `convert.make-zip` | boolean | i文庫 ZIP 作成 |
 | `download.interval` | float | 話間DL ウェイト (秒) |
@@ -708,7 +709,6 @@ narou setting name         # 読み取り
 | 設定名 | 型 | 説明 |
 |-------|-----|------|
 | `aozoraepub3dir` | directory | AozoraEpub3 の場所 |
-| `convert.epub-engine` | select | [EPUB エンジン](README.md#epub-エンジンの選択)。`auto`（既定） / `external` / `lite` / `native` / `fumiloom`。CLI・ネイティブ Web で指定可能 |
 | `line-height` | float | 行の高さ |
 | `difftool` | string | 外部 diff ツールパス |
 | `difftool.arg` | string | diff ツール引数 (%OLD, %NEW) |
