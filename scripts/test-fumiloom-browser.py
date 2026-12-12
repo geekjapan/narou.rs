@@ -19,6 +19,7 @@ from selenium.webdriver.support.ui import Select, WebDriverWait
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target/debug/narou_rs"
+XMP_COVER = ROOT / "tests/fixtures/fumiloom/xmp.jpg"
 
 
 def seed(library, mode):
@@ -36,6 +37,7 @@ def seed(library, mode):
     (state / "database.yaml").write_text("1: " + json.dumps(record) + "\n")
     book = library / "小説データ" / record["sitename"] / record["file_title"]
     (book / "本文").mkdir(parents=True)
+    shutil.copyfile(XMP_COVER, book / "cover.jpg")
     section = dict(index="1", href="/novel/n1234ab/1/", chapter="星の章", subchapter="",
                    subtitle="第一話", file_subtitle="第一話", subdate="2026-01-01 00:00:00",
                    download_time="2026-01-01 00:00:00 +0900")
@@ -89,6 +91,10 @@ def exercise(driver, base, library, book, tool, mode):
         assert "<dc:title>Mock Novel</dc:title>" in opf and "<dc:subject>probe</dc:subject>" in opf
         assert "第一話" in z.read("EPUB/nav.xhtml").decode()
         assert any("<rt>みなと</rt>" in z.read(n).decode() for n in z.namelist() if n.endswith(".xhtml"))
+        cover = XMP_COVER.read_bytes()
+        assert b"http://ns.adobe.com/xap/1.0/\x00" in cover
+        images = [n for n in z.namelist() if n.lower().endswith((".jpg", ".jpeg"))]
+        assert len(images) == 1 and z.read(images[0]) == cover, "XMP JPEG missing or modified"
     tool.unlink()
     driver.refresh()
     element(row).click()
@@ -126,7 +132,7 @@ def run_mode(driver, root, mode, checker):
                 time.sleep(0.1)
         epub = exercise(driver, base, library, book, tool, mode)
         subprocess.run(["java", "-jar", checker, str(epub)], check=True, timeout=120)
-        print(f"PASS Firefox + {mode}: settings, conversion, EPUBCheck, missing CLI", flush=True)
+        print(f"PASS Firefox + {mode}: settings, conversion, XMP JPEG, EPUBCheck, missing CLI", flush=True)
     finally:
         server.terminate()
         try:
