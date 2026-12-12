@@ -237,7 +237,7 @@ fn is_cover_image(rel: &str) -> bool {
 /// 挿絵の相対パスを検証し、`output_dir` 配下に収まる安全な実体パスのみ `Some` で返す。
 /// 中間テキストはダウンロードした小説本文由来のため、パストラバーサル
 /// （絶対パス `/etc/passwd`・`../` 脱出・ドライブ接頭辞・シンボリックリンク脱出）を防ぐ。
-fn safe_asset_path(output_dir: &Path, rel: &str) -> Option<PathBuf> {
+pub(super) fn safe_asset_path(output_dir: &Path, rel: &str) -> Option<PathBuf> {
     use std::path::Component;
     // セパレータ混在による検証回避を防ぐ（Aozora 形式は `/` 区切りのみ想定）。
     if rel.contains('\\') {

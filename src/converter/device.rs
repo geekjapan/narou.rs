@@ -163,16 +163,15 @@ pub struct OutputManager {
     no_strip: bool,
     use_dakuten_font: bool,
     yokogaki: bool,
-    #[cfg(feature = "lite")]
-    lite_epub: Option<LiteEpubContext>,
+    header: Option<EpubContext>,
 }
 
-/// `lite` feature での組み込み EPUB 生成に必要なメタ情報。
-/// `None` 項目は変換済みテキストから検出する。
-#[cfg(feature = "lite")]
+#[cfg(all(feature = "native-runtime", feature = "lite"))]
+pub type LiteEpubContext = EpubContext;
+
 #[derive(Debug, Clone, Default)]
 #[cfg(feature = "native-runtime")]
-pub struct LiteEpubContext {
+pub struct EpubContext {
     pub title: String,
     pub author: String,
 }
@@ -196,8 +195,7 @@ impl OutputManager {
             no_strip: false,
             use_dakuten_font: false,
             yokogaki: false,
-            #[cfg(feature = "lite")]
-            lite_epub: None,
+            header: None,
         }
     }
     pub fn with_verbose(mut self, verbose: bool) -> Self {
@@ -208,8 +206,12 @@ impl OutputManager {
     /// `lite` feature の組み込み EPUB 生成に使うメタ情報を設定する。
     /// 外部 AozoraEpub3 が見つからない場合のフォールバックとして使われる。
     #[cfg(feature = "lite")]
-    pub fn with_lite_epub(mut self, context: LiteEpubContext) -> Self {
-        self.lite_epub = Some(context);
+    pub fn with_lite_epub(self, context: LiteEpubContext) -> Self {
+        self.with_header(Some(context))
+    }
+
+    pub(super) fn with_header(mut self, context: Option<EpubContext>) -> Self {
+        self.header = context;
         self
     }
 
@@ -848,6 +850,9 @@ impl OutputManager {
         include_illust: bool,
     ) -> Result<PathBuf> {
         let preference = epub_engine_preference().resolve(self.device, self.aozora_epub3_path.is_some());
+        if preference == EpubEngine::FumiLoom {
+            return super::fumiloom::convert(input_txt, output_dir, self.header.as_ref(), include_illust, self.yokogaki);
+        }
         if preference == EpubEngine::Native {
             return self.run_native_epub(input_txt, output_dir, output_ext, include_illust);
         }
@@ -877,7 +882,7 @@ impl OutputManager {
         output_dir: &Path,
         output_ext: &str,
     ) -> Result<PathBuf> {
-        let context = self.lite_epub.clone().unwrap_or_default();
+        let context = self.header.clone().unwrap_or_default();
         // 挿絵の取り出しは [`Self::convert_file`] が受け持つ (EPUB を要求する
         // 経路すべてで必要なので、入口 1 箇所に寄せる)。
         // Java 版と同じ資産 (注記表・外字フォント・AozoraEpub3.ini) を読ませる。
@@ -929,9 +934,13 @@ impl OutputManager {
         let has_epub_engine = match preference {
             EpubEngine::Lite => cfg!(feature = "lite"),
             EpubEngine::Auto | EpubEngine::External => has_aozora,
-            EpubEngine::Native => has_aozora || cfg!(feature = "lite"),
+            EpubEngine::Native | EpubEngine::FumiLoom => has_aozora || cfg!(feature = "lite"),
         };
-        let has_standard_epub = preference == EpubEngine::Native || has_epub_engine;
+        let has_standard_epub = match preference {
+            EpubEngine::Native => true,
+            EpubEngine::FumiLoom => super::fumiloom::executable().is_some(),
+            _ => has_epub_engine,
+        };
         let has_kindlegen = has_epub_engine && Self::find_external_tool("kindlegen").is_some();
         vec![
             ("text".to_string(), true),
@@ -1120,6 +1129,7 @@ impl fmt::Display for StripError {
 enum EpubEngine {
     Auto,
     Native,
+    FumiLoom,
     /// Embedded engine (`lite` feature builds).
     Lite,
     /// External AozoraEpub3, even if the embedded engine is available.
@@ -1130,9 +1140,9 @@ enum EpubEngine {
 impl EpubEngine {
     fn resolve(self, device: Device, has_external: bool) -> Self {
         match self {
-            Self::Native if matches!(device, Device::Epub | Device::Reader | Device::Ibooks) => Self::Native,
-            Self::Auto | Self::Native if has_external || !cfg!(feature = "lite") => Self::External,
-            Self::Auto | Self::Native => Self::Lite,
+            Self::Native | Self::FumiLoom if matches!(device, Device::Epub | Device::Reader | Device::Ibooks) => self,
+            Self::Auto | Self::Native | Self::FumiLoom if has_external || !cfg!(feature = "lite") => Self::External,
+            Self::Auto | Self::Native | Self::FumiLoom => Self::Lite,
             explicit => explicit,
         }
     }
@@ -1160,6 +1170,7 @@ fn parse_epub_engine(value: &str) -> Option<EpubEngine> {
         "auto" => Some(EpubEngine::Auto),
         "lite" | "builtin" => Some(EpubEngine::Lite),
         "native" => Some(EpubEngine::Native),
+        "fumiloom" => Some(EpubEngine::FumiLoom),
         "external" | "java" | "aozora" => Some(EpubEngine::External),
         _ => None,
     }
@@ -1713,6 +1724,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fumiloom_is_explicit_and_limited_to_standard_epub() {
+        use super::EpubEngine::{Auto, FumiLoom};
+        assert_eq!(super::parse_epub_engine(" FumiLoom "), Some(FumiLoom));
+        for external in [false, true] {
+            for device in [Device::Epub, Device::Reader, Device::Ibooks] {
+                assert_eq!(FumiLoom.resolve(device, external), FumiLoom);
+            }
+            for device in [Device::Kobo, Device::Mobi] {
+                assert_eq!(FumiLoom.resolve(device, external), Auto.resolve(device, external));
+            }
+        }
+    }
+
     fn test_output_manager(device: Device) -> OutputManager {
         OutputManager {
             device,
@@ -1722,8 +1747,7 @@ mod tests {
             no_strip: false,
             use_dakuten_font: false,
             yokogaki: false,
-            #[cfg(feature = "lite")]
-            lite_epub: None,
+            header: None,
         }
     }
 

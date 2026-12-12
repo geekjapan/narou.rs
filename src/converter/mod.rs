@@ -8,6 +8,8 @@ pub mod device;
 pub mod epub;
 #[cfg(feature = "native-runtime")]
 pub mod epub_check;
+#[cfg(feature = "native-runtime")]
+mod fumiloom;
 pub mod ini;
 pub mod inspector;
 /// 出力ファイル名の命名規則。native (Inventory) と Worker (D1) の両方が
@@ -1018,6 +1020,7 @@ impl NovelConverter {
             .with_no_strip(no_strip)
             .with_use_dakuten_font(self.use_dakuten_font)
             .with_yokogaki(self.settings.enable_yokogaki)
+            .with_header(fumiloom::has_text_header(text).then(device::EpubContext::default))
             .convert_file(
                 &txt_path,
                 &self.settings.archive_path,
@@ -1215,11 +1218,10 @@ impl NovelConverter {
             .with_no_strip(no_strip)
             .with_use_dakuten_font(self.use_dakuten_font)
             .with_yokogaki(self.settings.enable_yokogaki);
-        #[cfg(feature = "lite")]
-        let output_manager = output_manager.with_lite_epub(device::LiteEpubContext {
+        let output_manager = output_manager.with_header(Some(device::EpubContext {
             title: toc_object.title.clone(),
             author: toc_object.author.clone(),
-        });
+        }));
         let base_name = txt_path
             .file_stem()
             .and_then(|stem| stem.to_str())

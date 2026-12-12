@@ -774,7 +774,7 @@ pub fn setting_variables() -> SettingVariables {
             "convert.add-dc-subject-to-epub",
             vis(
                 VarType::Boolean,
-                "EPUB変換時にstandard.opfファイルにdc:subject要素を追加する。小説のタグ情報がdc:subjectとして埋め込まれます",
+                "EPUB変換時にOPFファイルにdc:subject要素を追加する。小説のタグ情報がdc:subjectとして埋め込まれます",
             ),
         ),
         (
@@ -892,8 +892,11 @@ pub fn setting_variables() -> SettingVariables {
         (
             "convert.epub-engine",
             sel(
-                "EPUB 生成エンジンの選択。auto: 外部 AozoraEpub3 があればそれを使い、無ければ組み込み (要 lite ビルド) / lite: AozoraEpub3_Lite を使用 (要 lite ビルド) / external: 外部 AozoraEpub3 を使用 / native: epub / reader / ibooks のネイティブを強制",
-                vec!["auto", "lite", "external", "native"],
+                "EPUB 生成エンジンの選択。auto: 外部 AozoraEpub3 があればそれを使い、無ければ組み込み (要 lite ビルド) / lite: AozoraEpub3_Lite を使用 (要 lite ビルド) / external: 外部 AozoraEpub3 を使用 / native: epub / reader / ibooks のネイティブを強制 / fumiloom: PATH 上の FumiLoom CLI を使用 (ネイティブ環境のみ)",
+                vec!["auto", "lite", "external", "native",
+                    #[cfg(feature = "native-runtime")]
+                    "fumiloom",
+                ],
             ),
         ),
         (
@@ -1313,7 +1316,7 @@ pub fn webui_help_override(name: &str, base_help: &str) -> Option<String> {
         }
         "auto-add-tags" => "小説サイトから取得したタグを自動的に小説データに追加する",
         "convert.add-dc-subject-to-epub" => {
-            "EPUB変換時にstandard.opfファイルにdc:subject要素を追加する。\n小説のタグ情報がdc:subjectとして埋め込まれ、\n電子書籍リーダーでの検索やカテゴリ分類に活用できます。\n除外するタグは下の設定で指定できます"
+            "EPUB変換時にOPFファイルにdc:subject要素を追加する。\n小説のタグ情報がdc:subjectとして埋め込まれ、\n電子書籍リーダーでの検索やカテゴリ分類に活用できます。\n除外するタグは下の設定で指定できます"
         }
         "convert.dc-subject-exclude-tags" => {
             "dc:subjectに埋め込まないタグをカンマ区切りで指定します。\n<b>初期値:</b> 404,end（初回実行時に自動設定）\n<b>404:</b> 削除された小説に付くタグ\n<b>end:</b> 完結を示すタグ\n※すべてのタグを埋め込みたい場合は空欄にしてください"

@@ -390,6 +390,8 @@ fn select_summaries_for_setting(name: &str, info: &VarInfo) -> Option<Vec<String
             "組み込み (AozoraEpub3_Lite)".to_string(),
             "外部 AozoraEpub3".to_string(),
             "ネイティブ (epub / reader / ibooks)".to_string(),
+            #[cfg(feature = "native-runtime")]
+            "FumiLoom (epub / reader / ibooks)".to_string(),
         ],
         "convert.rotate-image" => vec![
             "自動 (AozoraEpub3.ini の RotateImage に従う)".to_string(),
@@ -449,6 +451,22 @@ mod tests {
 
     use crate::setting_core::{apply_device_related_settings, coerce_json_setting_value};
     use std::collections::HashMap;
+
+    #[cfg(feature = "native-runtime")]
+    #[tokio::test]
+    async fn fumiloom_is_selectable_in_native_settings() {
+        use crate::application::settings::{MemorySettingsStore, SettingsService};
+        let service = SettingsService::new(std::sync::Arc::new(MemorySettingsStore::new()));
+        let name = "convert.epub-engine";
+        let post = serde_json::json!({"settings": {"convert.epub-engine": "fumiloom"}});
+        assert!(super::apply_save(&service, &post).await.unwrap().failure.is_none());
+        let view = load_view(&service).await;
+        let entry = view["settings"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap();
+        assert_eq!(entry["value"], "fumiloom");
+        let keys = entry["select_keys"].as_array().unwrap();
+        let index = keys.iter().position(|key| key == "fumiloom").unwrap();
+        assert!(entry["select_summaries"][index].as_str().unwrap().contains("FumiLoom"));
+    }
 
     #[test]
     fn coerce_float_setting_from_string() {
