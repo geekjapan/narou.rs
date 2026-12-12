@@ -37,4 +37,36 @@ EPUBCheck 5.3.0 では次の 4 冊がそれぞれエラー 0 件、警告 0 件�
 | 表紙と挿絵・epub | 横書きで左開き。先頭画像と本文中の画像を計 2 枚収録 |
 | 連載・Web の ibooks | 縦書きで右開き。「星の章」の下に「第一話」。前書き、ルビ、後書きとタグ probe を保持 |
 
-Web は設定の保存・再表示と変換子プロセスを検証した。ブラウザー操作は検証範囲に含めていない。
+## ネイティブ Web と CI
+
+[FumiLoom E2E](../.github/workflows/fumiloom.yml) は Linux x86_64 で配布 ZIP の SHA-256 を照合し、実 CLI を使う統合テストと Firefox の操作テストを実行する。テスト用の自作原稿だけを使う。
+
+ローカルでは Firefox、Java 21、Python の仮想環境を用意し、FumiLoom v0.1.0 を PATH に追加する。Firefox が自動検出されない場合は環境変数 `FIREFOX_BINARY` に実行ファイルの絶対パスを指定する。
+
+```sh
+python -m pip install selenium==4.52.0
+cargo build --locked --bin narou_rs
+python scripts/test-fumiloom-browser.py /path/to/epubcheck-5.3.0/epubcheck.jar
+```
+
+Firefox 162.0 で YAML・SQLite の両方について次を確認した。
+
+1. 一覧から環境設定を開き、Global タブで FumiLoom を選択。保存して再読み込みしても選択が残る。
+2. 作品を選択して Convert を実行。完了表示と EPUB の書名、タグ、目次、ルビを確認する。
+3. テスト専用の CLI リンクを外して再実行。エラーが表示され、既存 EPUB のバイト列は変わらない。
+4. EPUBCheck 5.3.0 で両方ともエラー・警告 0 件。
+
+## 公開作品とビューアーの手動検証
+
+2026-12-12 に「小説家になろう」から作品ごとに空の蔵書へ取得した。`download.interval=2`、`device=epub`、`convert.epub-engine=fumiloom`、`force.enable_illust=true` を指定し、`download -n` の後に取得した ID を `convert` に渡した。公開作品は CI の対象外で、本文、画像、生成物はリポジトリに含めていない。
+
+| 入力 | 元のデータでの結果 |
+| --- | --- |
+| 短編 N0056ND | 成功。narou.rs の調査ログに連続改行の警告 1 件 |
+| 全 2 話の完結作 N9236NC | 成功。目次に両話を収録 |
+| 挿絵付き短編 N8626F | 成功。画像 1 枚を収録 |
+| 挿絵付き短編 N3375NC、N0031NC | いずれも FumiLoom が JPEG を `resource-content` で拒否。終了コード 3 |
+
+失敗した 2 作は蔵書の複製で JPEG の XMP を除くと、どちらも画像 1 枚を収録できた。元ファイルとの差分が XMP の APP1 セグメントだけであることを確認した。narou.rs は画像からメタデータを自動削除しない。
+
+元のまま成功した 3 冊と再試験の 2 冊は EPUBCheck 5.3.0 でエラー・警告 0 件。Firefox と EPUB.js 0.3.93 でこの 5 冊と自作 3 冊を開き、本文の描画、縦横の書字方向、目次の移動先、該当する作品のルビ・画像の表示を確認した。電子書籍リーダー実機は検証対象外。
