@@ -54,6 +54,9 @@ def exercise(driver, base, library, book, tool, mode):
     def element(css):
         return wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, css)))
 
+    # Tab links appear before storage detection finishes and the click handler is bound.
+    global_tab = '#settings-tabs a[data-tab="global"][aria-selected]'
+
     driver.get(base + "/assets/js/main.js")
     driver.delete_all_cookies()
     token = (library / ".narou/ui_token").read_text().strip()
@@ -67,7 +70,7 @@ def exercise(driver, base, library, book, tool, mode):
     wait.until(lambda d: len(d.window_handles) > 1 or "/settings" in d.current_url)
     if len(driver.window_handles) > 1:
         driver.switch_to.window(driver.window_handles[-1])
-    element('#settings-tabs a[data-tab="global"]').click()
+    element(global_tab).click()
     backend = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, ".storage-mode-current strong")))
     assert backend.get_property("textContent").lower().startswith(mode)
     selector = 'select[data-name="convert.epub-engine"]'
@@ -75,7 +78,7 @@ def exercise(driver, base, library, book, tool, mode):
     element("#btn-save-settings").click()
     wait.until(lambda d: "設定を保存しました" in d.find_element(By.TAG_NAME, "body").text)
     driver.refresh()
-    element('#settings-tabs a[data-tab="global"]').click()
+    element(global_tab).click()
     assert element(selector).get_property("value") == "fumiloom"
     if driver.current_window_handle != main:
         driver.close()
