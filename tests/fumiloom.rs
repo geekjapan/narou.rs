@@ -104,7 +104,7 @@ fn real_fumiloom_converts_text_and_web_reader_input() {
         assert!(out.status.success(), "{out:?}");
         assert_eq!(fs::read_to_string(root.join("input.txt")).unwrap(), text);
         let mut zip = zip::ZipArchive::new(
-            fs::File::open(root.join("book.epub")).expect(&format!("{out:?}")),
+            fs::File::open(root.join("book.epub")).unwrap_or_else(|e| panic!("{e}: {out:?}")),
         )
         .unwrap();
         let mut read = |name| {
