@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use encoding_rs::{Encoding, UTF_8};
@@ -1061,22 +1061,7 @@ fn add_dc_subject_to_epub(
 
     let mut archive = ZipArchive::new(File::open(epub_path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    let mut entries = Vec::new();
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
-        let mut body = Vec::new();
-        entry.read_to_end(&mut body).map_err(|e| e.to_string())?;
-        entries.push((entry.name().map_err(|e| e.to_string())?.to_string(), body));
-    }
-
-    let Some(opf_index) = entries
-        .iter()
-        .position(|(name, _)| name.ends_with("standard.opf"))
-    else {
-        return Err(messages::convert::opf_missing().to_string());
-    };
-
-    let mut content = String::from_utf8(entries[opf_index].1.clone()).map_err(|e| e.to_string())?;
+    let (opf_path, mut content) = narou_rs::converter::epub_check::package(&mut archive)?;
     let subject_re =
         Regex::new(r"(?ms)<dc:subject>.*?</dc:subject>\s*\n?\s*").map_err(|e| e.to_string())?;
     content = subject_re.replace_all(&content, "").into_owned();
@@ -1093,51 +1078,36 @@ fn add_dc_subject_to_epub(
             return Err(messages::convert::metadata_close_missing().to_string());
         }
         content = metadata_re
-            .replace(
-                &content,
-                format!("\n{}\n$1</metadata>", subject_lines.join("\n")),
-            )
+            .replace(&content, |captures: &regex::Captures<'_>| {
+                format!("\n{}\n{}</metadata>", subject_lines.join("\n"), &captures[1])
+            })
             .into_owned();
     }
-    entries[opf_index].1 = content.into_bytes();
 
-    let Some(mimetype_index) = entries.iter().position(|(name, _)| name == "mimetype") else {
-        return Err(messages::convert::mimetype_missing().to_string());
-    };
-
-    let temp_path = epub_path.with_file_name(format!(
-        "{}.tmp",
-        epub_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("output.epub")
-    ));
+    let mimetype = archive.index_for_name("mimetype").ok_or(messages::convert::mimetype_missing())?;
+    let opf = archive.index_for_name(&opf_path).ok_or(messages::convert::opf_missing())?;
+    let mut temp = tempfile::NamedTempFile::new_in(epub_path.parent().unwrap_or(Path::new(".")))
+        .map_err(|e| e.to_string())?;
     {
-        let file = File::create(&temp_path).map_err(|e| e.to_string())?;
-        let mut writer = ZipWriter::new(file);
+        let mut writer = ZipWriter::new(temp.as_file_mut());
         let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-        writer
-            .start_file("mimetype", stored)
-            .map_err(|e| e.to_string())?;
-        writer
-            .write_all(&entries[mimetype_index].1)
-            .map_err(|e| e.to_string())?;
-
-        let deflated = SimpleFileOptions::default();
-        for (name, body) in &entries {
-            if name == "mimetype" {
-                continue;
+        writer.start_file("mimetype", stored).map_err(|e| e.to_string())?;
+        let mut mime = archive.by_index(mimetype).map_err(|e| e.to_string())?;
+        std::io::copy(&mut mime, &mut writer).map_err(|e| e.to_string())?;
+        drop(mime);
+        for index in 0..archive.len() {
+            if index == opf {
+                writer.start_file(&opf_path, SimpleFileOptions::default()).map_err(|e| e.to_string())?;
+                writer.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+            } else if index != mimetype {
+                let entry = archive.by_index(index).map_err(|e| e.to_string())?;
+                writer.raw_copy_file(entry).map_err(|e| e.to_string())?;
             }
-            writer
-                .start_file(name, deflated)
-                .map_err(|e| e.to_string())?;
-            writer.write_all(body).map_err(|e| e.to_string())?;
         }
         writer.finish().map_err(|e| e.to_string())?;
     }
-
-    std::fs::remove_file(epub_path).map_err(|e| e.to_string())?;
-    std::fs::rename(&temp_path, epub_path).map_err(|e| e.to_string())?;
+    drop(archive);
+    temp.persist(epub_path).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1326,6 +1296,37 @@ mod tests {
 
     impl narou_rs::application::messages::MessageSink for TestSink {
         fn emit(&self, _stream: narou_rs::application::messages::Stream, _text: &str) {}
+    }
+
+    #[test]
+    fn dc_subject_follows_the_container_for_native_and_fumiloom_epubs() {
+        use std::io::{Read, Write};
+        use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.epub");
+        for opf in ["item/standard.opf", "EPUB/book.opf"] {
+            let mut writer = ZipWriter::new(std::fs::File::create(&path).unwrap());
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file("mimetype", stored).unwrap();
+            writer.write_all(b"application/epub+zip").unwrap();
+            writer.start_file("META-INF/container.xml", stored).unwrap();
+            write!(writer, r#"<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="{opf}"/></rootfiles></container>"#).unwrap();
+            writer.start_file("unused/standard.opf", stored).unwrap();
+            writer.write_all(b"decoy").unwrap();
+            writer.start_file(opf, stored).unwrap();
+            writer.write_all(b"<package><metadata><dc:subject>old</dc:subject></metadata></package>").unwrap();
+            writer.finish().unwrap();
+
+            super::add_dc_subject_to_epub(&path, &["A&B $1".into()]).unwrap();
+            let mut result = ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+            assert_eq!(result.index_for_name("mimetype"), Some(0));
+            assert_eq!(result.by_index(0).unwrap().compression(), CompressionMethod::Stored);
+            let mut updated = String::new();
+            result.by_name(opf).unwrap().read_to_string(&mut updated).unwrap();
+            assert!(updated.contains("<dc:subject>A&amp;B $1</dc:subject>"));
+            assert!(!updated.contains("old"));
+        }
     }
 
     #[test]

@@ -6,6 +6,8 @@ pub mod dakuten_font;
 pub mod device;
 #[cfg(feature = "native-runtime")]
 pub mod epub;
+#[cfg(feature = "native-runtime")]
+pub mod epub_check;
 pub mod ini;
 pub mod inspector;
 /// 出力ファイル名の命名規則。native (Inventory) と Worker (D1) の両方が
