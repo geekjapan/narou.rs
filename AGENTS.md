@@ -1,5 +1,4 @@
 # Project Runtime Kernel
-dev-gear: G3 — OpenSpec 導入済み。trivial かつ可逆な単発修正のみ G2 ループ可(gear 定義は user-scope CLAUDE.md の 3 ギア制)
 
 このファイルは、この fork で AI エージェント（Claude Code / Codex 等）が作業するときの project-scope 初期化ルールと、`narou.rs` 固有の開発ルールをまとめたものです。`CLAUDE.md` はこのファイルをインポートするだけの薄いラッパーであり、Claude / Codex のどちらで作業しても本ファイルが唯一の正本となります。
 
@@ -15,10 +14,8 @@ dev-gear: G3 — OpenSpec 導入済み。trivial かつ可逆な単発修正の�
 - repository 内では、より近い `AGENTS.md`、`CLAUDE.md`、domain docs、ADR を優先する。
 
 ## Workflow Routing
-- change / spec / feature / 設計 / policy / architecture / multi-session 系の作業は、可能なら OPSX/OpenSpec を背骨にする。
-- trivial で可逆な単発変更、またはドキュメントの狭い追記は、OPSX を省略して直接処理してよい。
 - `diagnose`、検証、レビュー系など非変更系の skill は必要に応じて使ってよい。
-- mattpocock 系 skill は OPSX と競合させず、要件整理、TDD、診断、設計深化の精度レイヤーとして使う。
+- mattpocock 系 skill は要件整理、TDD、診断、設計深化の精度レイヤーとして使う。
 
 ## Response Economy
 - 人間との思考・相談・最終説明は日本語で短く書く。
@@ -29,7 +26,6 @@ dev-gear: G3 — OpenSpec 導入済み。trivial かつ可逆な単発修正の�
 ## Project Rules
 - 以降の `narou.rs` 固有ルールは、この fork の実装・互換性・Git 運用の正本として扱う。
 - user-scope の詳細ルールは各エージェントの user 設定側に置き、project に混ぜる必要があるものだけここへ昇格する。
-- GitNexus は廃止済み。`.gitnexus/`、GitNexus hook、GitNexus skill、GitNexus 注入ブロックは再導入しない。
 
 # narou.rs — Rust Port of narou.rb
 

@@ -1,15 +1,12 @@
 # Native EPUB3 conversion (2026-06-07)
 
 ## Goal
-Generate EPUB3 directly in Rust for `.epub`-producing devices, removing the Java/AozoraEpub3 dependency for the default path. OpenSpec change: `openspec/changes/native-epub3-conversion`.
+Generate EPUB3 directly in Rust for standard EPUB devices without Java.
 
 ## Route selection (src/converter/device.rs)
-- `epub` / `reader` / `ibooks` devices now default to the native path (`build_epub_output` → `run_native_epub`).
-- `mobi` (kindlegen) and `kobo` (AozoraEpub3) routes are unchanged.
-- `OutputManager::use_aozora_engine` decides the engine:
-  1. env `NAROU_RS_EPUB_ENGINE=native|aozora` forces the route (validation/comparison only).
-  2. else local_setting `convert.use-aozoraepub3` (bool, default false). When true AND both `aozora_epub3_path` and a resolvable Java command exist, fall back to the legacy AozoraEpub3 path; otherwise native.
-- `run_aozora_epub3` is preserved intact for the fallback.
+- `auto` prefers external AozoraEpub3 and falls back to embedded Lite when compiled in.
+- Select `convert.epub-engine=native` or `NAROU_RS_EPUB_ENGINE=native` for `epub`, `reader`, and `ibooks`. The environment variable takes precedence.
+- Kobo and MOBI retain automatic selection when native is requested.
 
 ## Native module (src/converter/epub/)
 - `mod.rs` — `build_epub(input_txt, output_dir, output_ext, &EpubOptions)` orchestration; `EpubOptions { embed_font, include_illust, line_height }`.
