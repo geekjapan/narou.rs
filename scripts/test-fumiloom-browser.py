@@ -86,7 +86,8 @@ def exercise(driver, base, library, book, tool, mode):
     driver.get(base + "/")
     element(row).click()
     element("#btn-convert").click()
-    wait.until(lambda d: "EPUBファイルを出力しました" in d.find_element(By.ID, "console").text)
+    # The EPUB output message precedes dc:subject insertion and republication.
+    wait.until(lambda d: "変換処理完了: 1/1件" in d.find_element(By.ID, "console").text)
     epub = wait.until(lambda _: next(book.glob("*.epub"), None))
     original = epub.read_bytes()
     with ZipFile(epub) as z:
@@ -103,6 +104,7 @@ def exercise(driver, base, library, book, tool, mode):
     element(row).click()
     element("#btn-convert").click()
     wait.until(lambda d: "FumiLoom CLI" in d.find_element(By.ID, "console").text)
+    wait.until(lambda d: "変換処理完了: 0/1件" in d.find_element(By.ID, "console").text)
     assert epub.read_bytes() == original
     return epub
 
