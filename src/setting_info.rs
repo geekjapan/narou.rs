@@ -892,7 +892,7 @@ pub fn setting_variables() -> SettingVariables {
         (
             "convert.epub-engine",
             sel(
-                "EPUB 生成エンジンの選択。auto: epub / reader / ibooks はネイティブ、kobo / mobi は外部優先 / lite: AozoraEpub3_Lite を使用 (要 lite ビルド) / external: 外部 AozoraEpub3 を使用 / native: epub / reader / ibooks のネイティブを強制",
+                "EPUB 生成エンジンの選択。auto: 外部 AozoraEpub3 があればそれを使い、無ければ組み込み (要 lite ビルド) / lite: AozoraEpub3_Lite を使用 (要 lite ビルド) / external: 外部 AozoraEpub3 を使用 / native: epub / reader / ibooks のネイティブを強制",
                 vec!["auto", "lite", "external", "native"],
             ),
         ),

@@ -519,8 +519,10 @@ impl OutputManager {
             })?;
         }
 
+        let safe_names = cfg!(windows)
+            || std::env::var("NAROU_RS_AOZORA_SAFE_NAMES").as_deref() == Ok("1");
         let invocation =
-            prepare_aozora_invocation(input_txt, output_dir, output_ext, &output_path)?;
+            prepare_aozora_invocation(input_txt, output_dir, output_ext, &output_path, safe_names)?;
         let actual_aozora_output_path = absolutize_path(&invocation.expected_output_path);
 
         for arg in self.build_aozora_epub3_args(
@@ -845,19 +847,11 @@ impl OutputManager {
         output_ext: &str,
         include_illust: bool,
     ) -> Result<PathBuf> {
-        let preference = epub_engine_preference();
-        if matches!(self.device, Device::Epub | Device::Reader | Device::Ibooks)
-            && (preference == EpubEngine::Native
-                || (preference == EpubEngine::Auto
-                    && !(crate::compat::load_local_setting_bool("convert.use-aozoraepub3")
-                        && self.aozora_epub3_path.is_some()
-                        && resolve_java_command_path().is_some())))
-        {
+        let preference = epub_engine_preference().resolve(self.device, self.aozora_epub3_path.is_some());
+        if preference == EpubEngine::Native {
             return self.run_native_epub(input_txt, output_dir, output_ext, include_illust);
         }
-        if preference == EpubEngine::External
-            || (preference != EpubEngine::Lite && self.aozora_epub3_path.is_some())
-        {
+        if preference == EpubEngine::External {
             return self.run_aozora_epub3(input_txt, output_dir, output_ext);
         }
         #[cfg(feature = "lite")]
@@ -866,14 +860,11 @@ impl OutputManager {
         }
         #[cfg(not(feature = "lite"))]
         {
-            if preference == EpubEngine::Lite {
-                return Err(NarouError::Conversion(
-                    "NAROU_RS_EPUB_ENGINE=lite ですが、この実行ファイルは組み込み EPUB \
-                     エンジン入りでビルドされていません (cargo build --features lite)"
-                        .into(),
-                ));
-            }
-            self.run_aozora_epub3(input_txt, output_dir, output_ext)
+            Err(NarouError::Conversion(
+                "NAROU_RS_EPUB_ENGINE=lite ですが、この実行ファイルは組み込み EPUB \
+                 エンジン入りでビルドされていません (cargo build --features lite)"
+                    .into(),
+            ))
         }
     }
 
@@ -937,11 +928,10 @@ impl OutputManager {
         let has_aozora = Self::find_external_tool("AozoraEpub3").is_some();
         let has_epub_engine = match preference {
             EpubEngine::Lite => cfg!(feature = "lite"),
-            EpubEngine::External => has_aozora,
-            EpubEngine::Auto | EpubEngine::Native => has_aozora || cfg!(feature = "lite"),
+            EpubEngine::Auto | EpubEngine::External => has_aozora,
+            EpubEngine::Native => has_aozora || cfg!(feature = "lite"),
         };
-        let has_standard_epub = matches!(preference, EpubEngine::Auto | EpubEngine::Native)
-            || has_epub_engine;
+        let has_standard_epub = preference == EpubEngine::Native || has_epub_engine;
         let has_kindlegen = has_epub_engine && Self::find_external_tool("kindlegen").is_some();
         vec![
             ("text".to_string(), true),
@@ -1134,6 +1124,18 @@ enum EpubEngine {
     Lite,
     /// External AozoraEpub3, even if the embedded engine is available.
     External,
+}
+
+#[cfg(feature = "native-runtime")]
+impl EpubEngine {
+    fn resolve(self, device: Device, has_external: bool) -> Self {
+        match self {
+            Self::Native if matches!(device, Device::Epub | Device::Reader | Device::Ibooks) => Self::Native,
+            Self::Auto | Self::Native if has_external || !cfg!(feature = "lite") => Self::External,
+            Self::Auto | Self::Native => Self::Lite,
+            explicit => explicit,
+        }
+    }
 }
 
 /// `convert.epub-engine` picks the engine; `NAROU_RS_EPUB_ENGINE` overrides it
@@ -1386,8 +1388,9 @@ fn prepare_aozora_invocation(
     output_dir: &Path,
     output_ext: &str,
     final_output_path: &Path,
+    safe_names: bool,
 ) -> Result<AozoraInvocation> {
-    if should_use_aozora_temp_workspace(input_txt, output_dir) {
+    if safe_names && should_use_aozora_temp_workspace(input_txt, output_dir) {
         AozoraInvocation::temporary(input_txt, output_ext, final_output_path)
     } else {
         Ok(AozoraInvocation::direct(
@@ -1694,6 +1697,22 @@ mod tests {
         prepare_aozora_invocation, strip_mobi_sources, truncate_output_for_error,
     };
 
+    #[test]
+    fn auto_prefers_external_and_native_requires_explicit_selection() {
+        use super::EpubEngine::{Auto, External, Lite, Native};
+        let fallback = if cfg!(feature = "lite") { Lite } else { External };
+        for device in [Device::Epub, Device::Reader, Device::Ibooks, Device::Kobo, Device::Mobi] {
+            assert_eq!(Auto.resolve(device, true), External);
+            assert_eq!(Auto.resolve(device, false), fallback);
+            if matches!(device, Device::Kobo | Device::Mobi) {
+                assert_eq!(Native.resolve(device, false), fallback);
+            } else {
+                assert_eq!(Native.resolve(device, true), Native);
+                assert_eq!(Native.resolve(device, false), Native);
+            }
+        }
+    }
+
     fn test_output_manager(device: Device) -> OutputManager {
         OutputManager {
             device,
@@ -1810,9 +1829,11 @@ mod tests {
         fs::write(illust_dir.join("1-0.jpg"), b"illust").unwrap();
 
         let final_output = dir.join("title〜.epub");
-        let invocation = prepare_aozora_invocation(&input, &dir, ".epub", &final_output).unwrap();
+        let invocation = prepare_aozora_invocation(&input, &dir, ".epub", &final_output, true).unwrap();
 
-        // 〜(U+301C) は Unicode リスキー文字なので OS を問わず安全名ワークスペースへ退避する（Issue #11）。
+        let direct = prepare_aozora_invocation(&input, &dir, ".epub", &final_output, false).unwrap();
+        assert_eq!(direct.input_txt, input);
+        assert!(!direct.needs_final_copy());
         assert_ne!(invocation.input_txt, input);
         assert_eq!(
             invocation.expected_output_path.file_name().unwrap().to_str().unwrap(),
@@ -1831,7 +1852,7 @@ mod tests {
         fs::write(&input, "title\nauthor\nbody").unwrap();
 
         let final_output = dir.join("title♠.epub");
-        let invocation = prepare_aozora_invocation(&input, &dir, ".epub", &final_output).unwrap();
+        let invocation = prepare_aozora_invocation(&input, &dir, ".epub", &final_output, true).unwrap();
 
         if cfg!(windows) {
             assert_ne!(invocation.input_txt, input);

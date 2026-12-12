@@ -144,6 +144,7 @@ pub struct NativeHttpClient {
     client: reqwest::blocking::Client,
     user_agent: String,
     tiers: Arc<Mutex<TierState>>,
+    retry_transient: bool,
     /// Login cookies are only refreshed for hosts that already store one, so a
     /// site the user never signed in to never gains an entry here.
     cookie_store: Option<Arc<dyn crate::platform::CookieStore>>,
@@ -177,6 +178,7 @@ impl NativeHttpClient {
             client,
             user_agent: user_agent.to_string(),
             tiers: Arc::new(Mutex::new(TierState::default())),
+            retry_transient: std::env::var("NAROU_RS_HTTP_RETRY").as_deref() == Ok("1"),
             cookie_store: None,
         })
     }
@@ -237,7 +239,10 @@ impl NativeHttpClient {
                 Ok(value) => matches!(value.status, 500 | 502 | 504),
                 Err(_) => true,
             };
-            if retryable && let Some(domain) = domain.as_deref() && let Some(delay) = backoff.next() {
+            if self.retry_transient && retryable
+                && let Some(domain) = domain.as_deref()
+                && let Some(delay) = backoff.next()
+            {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
                 self.tiers.lock().forget(domain);
                 continue;
@@ -1255,6 +1260,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_untrusted_get_returns_transient_failure_without_retry() {
+        let error = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (url, server) = serve_responses(vec![error, error]);
+        let mut client = native_tiers_only(&url);
+        client.retry_transient = false;
+        let chain = RedirectChain::new(HttpRequest::get(url), 10);
+        let (_, response) = client.send_validated_hop(chain, None).await.unwrap();
+        server.join().unwrap();
+        assert_eq!(response.status, 500);
+    }
+
+    #[tokio::test]
     async fn native_untrusted_get_retries_after_transient_failure() {
         let error = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let (url, server) = serve_responses(vec![
@@ -1262,7 +1279,8 @@ mod tests {
             error,
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
         ]);
-        let client = native_tiers_only(&url);
+        let mut client = native_tiers_only(&url);
+        client.retry_transient = true;
         let chain = RedirectChain::new(HttpRequest::get(url), 10);
         let (_, response) = client.send_validated_hop(chain, None).await.unwrap();
         server.join().unwrap();

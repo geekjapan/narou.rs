@@ -14,7 +14,7 @@
 - **なろう**: narou.rb参照データと完全互換確認済み
 - **カクヨム (ID=1177354055617350769)**: **完全互換達成** — 行数完全一致 (25,273/25,273)、行単位 diff 0件。`cargo test` の `tests/convert_parity.rs` で byte-for-byte fixture テスト通過
 - ※米印変換、全角数字、ルビ、auto_join_line、各種文字変換も完全一致
-- **ネイティブ EPUB3 生成 (2026-06)**: Java/AozoraEpub3 非依存の Rust ネイティブ経路 (`src/converter/epub/`) を実装。`epub`/`reader`/`ibooks` は既定でネイティブ生成。`convert.use-aozoraepub3` で AozoraEpub3 退避、`NAROU_RS_EPUB_ENGINE` で強制切替。8作品で epubcheck 5.3.0 を 0 エラー/0 警告で通過。
+- **ネイティブ EPUB3 生成 (2026-06)**: Java/AozoraEpub3 非依存の Rust ネイティブ経路 (`src/converter/epub/`) を実装。`epub`/`reader`/`ibooks` は既定で外部 AozoraEpub3 を優先。`convert.epub-engine=native` または `NAROU_RS_EPUB_ENGINE=native` でネイティブ生成。8作品で epubcheck 5.3.0 を 0 エラー/0 警告で通過。
 
 ### ダウンロード互換性
 - なろう (n8858hb, 24セクション) DL完走確認済み

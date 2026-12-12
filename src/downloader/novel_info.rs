@@ -65,11 +65,13 @@ impl NovelInfo {
         let resolved_url = setting
             .novel_info_url_with_captures(&captures)
             .unwrap_or_else(|| setting.interpolate(novel_info_url));
+        let supplement = cfg!(feature = "native-runtime")
+            && std::env::var("NAROU_RS_TOC_FALLBACK").as_deref() == Ok("1");
         if resolved_url == toc_url {
             // The TOC fetch already ran `pretreatment_source`; parsing it with
             // the novel-info rules is identical to re-fetching the same URL
             // and pre-treating it again.
-            return Ok(Self::from_detail_or_toc(setting, toc_source, toc_source).await);
+            return Ok(Self::from_detail_or_toc(setting, toc_source, toc_source, supplement).await);
         }
         let policy = http_policy::FetchPolicy::for_site(setting);
         match http_policy::fetch_text(
@@ -95,15 +97,15 @@ impl NovelInfo {
                     },
                 )
                 .await?;
-                Ok(Self::from_detail_or_toc(setting, &body, toc_source).await)
+                Ok(Self::from_detail_or_toc(setting, &body, toc_source, supplement).await)
             }
             Err(_) => Ok(Self::from_toc_source(setting, toc_source).await),
         }
     }
 
-    async fn from_detail_or_toc(setting: &SiteSetting, detail: &str, toc_source: &str) -> Self {
+    async fn from_detail_or_toc(setting: &SiteSetting, detail: &str, toc_source: &str, supplement: bool) -> Self {
         let mut info = Self::from_novel_info_source(setting, detail).await;
-        if info.has_missing_core_fields() {
+        if supplement && info.has_missing_core_fields() {
             info.fill_missing_from(Self::from_toc_source(setting, toc_source).await);
         }
         info
@@ -222,7 +224,11 @@ mod tests {
             <span style=\"font-size:150%\" itemprop=\"name\">テスト小説</span>\n\
             <div align=\"right\">作者：<span itemprop=\"author\">著者名</span></div>";
 
-        let info = NovelInfo::from_detail_or_toc(&setting, challenge, toc).await;
+        let detail = NovelInfo::from_detail_or_toc(&setting, challenge, toc, false).await;
+        assert!(detail.title.is_none());
+        assert!(detail.author.is_none());
+
+        let info = NovelInfo::from_detail_or_toc(&setting, challenge, toc, true).await;
 
         assert_eq!(info.title.as_deref(), Some("テスト小説"));
         assert_eq!(info.author.as_deref(), Some("著者名"));

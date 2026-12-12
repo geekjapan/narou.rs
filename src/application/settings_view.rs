@@ -386,7 +386,7 @@ fn select_summaries_for_setting(name: &str, info: &VarInfo) -> Option<Vec<String
             "常に埋め込む".to_string(),
         ],
         "convert.epub-engine" => vec![
-            "自動 (epub / reader / ibooks はネイティブ)".to_string(),
+            "自動 (外部があれば外部)".to_string(),
             "組み込み (AozoraEpub3_Lite)".to_string(),
             "外部 AozoraEpub3".to_string(),
             "ネイティブ (epub / reader / ibooks)".to_string(),
