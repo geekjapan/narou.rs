@@ -12,6 +12,7 @@
 | Claude などの LLM から蔵書を検索・閲覧したい | `narou_rs_mcp` / `POST /api/v1/mcp` | MCP / CLI / Web |
 | 外部スクリプトや自作リーダーから蔵書を読みたい | `/api/v1` / `/api/read/v1` (`narou_rs api`) | HTTP API |
 | 複数の短編・シリーズを 1 冊の EPUB にまとめたい | バーチャル小説 (`narou_rs virtual`) | CLI / Web UI |
+| EPUB の変換エンジンを選びたい | [エンジンの一覧](README.md#epub-エンジンの選択)・[FumiLoom の導入と変換例](docs/fumiloom.md) | CLI / ネイティブ Web UI |
 | 好きな作者の新作を自動で追いかけたい | 作者トラッキング (`narou_rs author`) | CLI / Web UI |
 | 特定の作品・タグ・作者・サイトを一覧から隠したい | 非表示管理 (`narou_rs hidden`) | CLI / Web UI |
 | ブラウザで開いている小説をすぐ登録したい | ブックマークレット (`/bookmarklet`) | Web UI |
@@ -55,7 +56,7 @@ narou_rs setting queue.retry-backoff=...
 
 ### セルフアップデートのエディション選択
 
-Web UI や自動更新で取得するバイナリの種類を、`self-update.variant` で通常版・non-GPL 版から選択できます。Linux サーバー上で systemd サービスとして動かしている場合の自動更新手順は [docs/systemd-self-update.md](docs/systemd-self-update.md) にまとまっています。
+配布版では `self-update.variant` で更新時に取得する通常版・GPL 版を選択できます。このフォークをソースからビルドした場合は [再ビルドで更新](README.md#2-このフォークをビルドする)してください。Linux サーバー上で systemd サービスとして動かしている場合の自動更新手順は [docs/systemd-self-update.md](docs/systemd-self-update.md) にまとまっています。
 
 ## 外部連携：MCP サーバー & 外部公開 API
 

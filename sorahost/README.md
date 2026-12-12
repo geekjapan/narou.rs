@@ -167,13 +167,14 @@ NAROU_PUBLIC_HOST=narou.example.com     # 公開ホスト名
 | `NAROU_RS_SECTION_CACHE` | `0` で話ごとの変換キャッシュを作らない | 通常は未設定 (start.sh が `convert.section-cache=false` を入れる) | **環境変数が優先** |
 | `NAROU_RS_KEEP_TXT` | `0` で変換済みテキストを残さない (ファイルにも DB にも。EPUB は都度再変換) | 通常は未設定 (start.sh が `convert.keep-txt=false`) | **環境変数が優先** |
 | `NAROU_RS_LEGACY_YAML` | `1` で SQLite をやめ YAML 管理に戻す | 通常は未設定 | 環境変数のみ |
-| `NAROU_RS_EPUB_ENGINE` | EPUB エンジン | `lite` / `external` / `auto` (未設定 = auto) | **環境変数が `convert.epub-engine` より優先** |
+| `NAROU_RS_EPUB_ENGINE` | EPUB エンジン | `auto` / `lite` / `external` / `native` / `fumiloom` | **環境変数が `convert.epub-engine` より優先**。両方未設定なら `auto` |
 | `NAROU_RS_APP` / `NAROU_RS_LIBRARY` | `app/` とライブラリの場所 | 通常は未設定 (配備パスから自動) | start.sh |
 | `NAROU_RS_PORT` | 待受ポート | 通常は未設定 (プラットフォームの `PORT` を使う) | start.sh |
 | `NAROU_CONNECTOR_TOKEN` | コネクタ (cloudflared) の接続トークン。置くと起動する (basic 認証は既定で有効のまま) | ダッシュボードの Add a replica の値 | start.sh |
 | `NAROU_PUBLIC_HOST` | 公開ホスト名。置くとその Host 以外を弾く | 例 `narou.example.com` | start.sh |
 | `NAROU_CONNECTOR_TOKEN_FILE` | トークンをファイルで渡す場合のパス | 既定 `$VOLUME_DIR/.connector-token` | start.sh |
 
+- 標準の配備では組み込みの Lite を利用できます。このフォークの `native`・`fumiloom` は `epub`・`reader`・`ibooks` 向けです。[FumiLoom CLI](../docs/fumiloom.md) は配備物に含まれず、利用にはコンテナ内で実行できるバイナリと絶対パスの `PATH` 設定が必要です。
 - `PORT` はプラットフォームから渡される値のため、**ユーザー側では設定しないでください** (narou はこのポートにバインドします)
 - `s3` を選択して設定値が 1 つでも不足している場合、**起動に失敗します** (自動的にローカル保存へフォールバックすることはありません)
 - ログインが必要なサイトを利用する場合は `NAROU_RS_LOGIN_KEY` を設定してください (鍵を変更すると保存済み Cookie は復号できなくなるため再インポートが必要です)

@@ -97,7 +97,11 @@ src/
     output.rs                      - create_output_text_path/filename, extract_domain/ncode_like
     ini.rs                         - IniData / IniValue (INI parser/serializer)
     settings.rs                    - NovelSettings (44 items, INI overlay, replace.txt)
-    device.rs                      - OutputManager (端末別出力: epub, mobi, kindle等)
+    device.rs                      - OutputManager、端末別の EPUB エンジン選択
+    epub_check.rs                  - container.xml からの OPF 特定、FumiLoom 出力の構造検査
+    fumiloom/
+      mod.rs                       - CLI 検索、参照画像のコピー、変換実行と検査後の出力
+      manuscript.rs                - テキストの書誌判定と青空文庫形式の一時原稿への整形
     epub/                          - ネイティブ EPUB3 生成 (Java/AozoraEpub3 非依存)
       mod.rs                       - build_epub オーケストレーション, EpubOptions
       parser.rs                    - 青空中間テキスト→中間表現(Block/Page/Document), 改ページ分割
@@ -209,6 +213,15 @@ For each section:
   (if postscript) ...
 (if enable_display_end_of_book) \n［＃ここから地付き］［＃小書き］（本を読み終わりました）［＃小書き終わり］［＃ここで地付き終わり］\n
 ```
+
+### EPUB エンジンと FumiLoom 連携
+
+CLI とネイティブ Web の子プロセスは [device.rs](../src/converter/device.rs) でエンジンを決める。有効な `NAROU_RS_EPUB_ENGINE`、ローカル設定、グローバル設定を順に参照する。`auto` は外部 AozoraEpub3 を優先し、見つからない場合は `lite` feature 付きビルドで組み込みエンジンを使う。`native` と `fumiloom` を選択できる端末は `epub`・`reader`・`ibooks`。
+
+1. [manuscript.rs](../src/converter/fumiloom/manuscript.rs) で、空行が消える前にテキストの書誌を判定する。変換時に書名と著者を本文から分離し、注記を整える。
+2. [fumiloom/mod.rs](../src/converter/fumiloom/mod.rs) は出力先の一時ディレクトリに UTF-8 の原稿と参照画像を用意し、絶対パスの `PATH` エントリから見つけた CLI を起動する。書誌、書字方向、画像のルートを引数で渡す。
+3. [epub_check.rs](../src/converter/epub_check.rs) で ZIP 先頭の `mimetype`、書誌、manifest の各ファイル、目次、XHTML、spine の参照を検査する。検査に成功した EPUB だけを出力先へ移動する。CI では別途 [EPUBCheck を実行](fumiloom.md#ネイティブ-web-と-ci)する。
+4. [convert.rs](../src/commands/convert.rs) がタグを追加する際は、`META-INF/container.xml` の `rootfile` をたどって OPF を更新する。最終的な EPUB の検査はタグの反映を含む変換処理の完了後に行う。
 
 ## 技術スタック
 

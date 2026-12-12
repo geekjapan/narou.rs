@@ -89,7 +89,7 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 | `init` | ✅ | ✅ 完了 | AozoraEpub3 設定含め完全 |
 | `download` | ✅ | 🟡 部分 | `--mail` と保存フォルダ欠落時の再DL確認まで実装。Pixiv (小説/小説シリーズ/イラスト・漫画/漫画シリーズ)、サイト定義の `headers:`/`min_interval:`、`narou login` のログイン Cookie フォールバックまで対応。`mail` 系の end-to-end は `tests/mail_e2e.rs` で完了済み |
 | `update` | ✅ | 🟡 部分 | Ruby版ターゲット解決、freeze.yaml参照、完結タグ同期、`--gl`主要挙動、`update.strong` 相当の同日本文比較、section hash cache 永続化、digest選択肢、差分cache退避、Ctrl+C 中断、ドメイン別並列DL (`update.max-parallel-domains`)、hotentryのcopy/send/mailまでは実装済み。hotentry 周辺の細部が残る |
-| `convert` | ✅ | 🟡 部分 | `--output` / `--enc` / テキストファイル入力 / `--inspect` / `convert.inspect` / `--no-open` / `--no-epub` / `--no-mobi` / `--no-strip` / `--make-zip` / `--no-zip` / `--verbose` / `device` 設定反映 / `convert.multi-device` / `convert.copy-to` / `convert.copy-zip-to` / `convert.copy-to-grouping` / `--ignore-default` / `--ignore-force` / `dc:subject` 埋め込み / `調査ログ.txt` 生成、`enable_erase_introduction` / `enable_erase_postscript`、表紙タイトルの `title_date` / 完結装飾反映、Ruby式の auto-indent 判定、保存済み/未保存の挿絵ローカル注記化と保存INFO、ネイティブ EPUB3 と `lite` feature の組み込み AozoraEpub3_Lite まで実装。実機 send 最終確認が残る |
+| `convert` | ✅ | 🟡 部分 | `--output` / `--enc` / テキストファイル入力 / `--inspect` / `convert.inspect` / `--no-open` / `--no-epub` / `--no-mobi` / `--no-strip` / `--make-zip` / `--no-zip` / `--verbose` / `device` 設定反映 / `convert.multi-device` / `convert.copy-to` / `convert.copy-zip-to` / `convert.copy-to-grouping` / `--ignore-default` / `--ignore-force` / `dc:subject` 埋め込み / `調査ログ.txt` 生成、`enable_erase_introduction` / `enable_erase_postscript`、表紙タイトルの `title_date` / 完結装飾反映、Ruby式の auto-indent 判定、保存済み/未保存の挿絵ローカル注記化と保存INFO、ネイティブ EPUB3、`lite` feature の組み込み AozoraEpub3_Lite、[FumiLoom CLI 連携](docs/fumiloom.md)まで実装。実機 send 最終確認が残る |
 | `list` | ✅ | ✅ 完了 | `limit`, `--latest`, `--gl`, `--reverse`, `--url`, `--kind`, `--site`, `--author`, `--filter`, `--grep`, `--tag`, `--sort-by`, `--echo` と pipe 時ID出力まで実装 |
 | `tag` | ✅ | ✅ 完了 | `--add`, `--delete`, `--color`, `--clear`、引数なしタグ一覧、タグ検索、`tag_colors.yaml` 自動色ローテーションと `webui.new-tag-color` 既定色まで実装 |
 | `freeze` | ✅ | ✅ 完了 | `--list` / `--on` / `--off`、凍結集合と `frozen` タグの同期、URL/Nコード/alias/tag 解決まで実装 |
@@ -591,12 +591,13 @@ Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Cl
 - Worker のストリーミング EPUB も共通設定から横書き・挿絵の有無・濁点フォント・行高を反映し、CSS / フォント資産を実際に埋め込む。本文・XHTML・画像は immutable stage から順に供給し、完成 EPUB・全話本文・全画像を保持しない。表紙画像も処理結果を stage に固定して書き出しで再利用する。変換 API の端末指定は EPUB のみ受理し、非対応端末と個別 `enable_inspect` は明示的に拒否する。
 - 表紙候補は作品ルートの `cover.jpg` → `cover.png` → `cover.jpeg` の順で探す。Worker は明示的な表紙だけを選び、本文の先頭の挿絵を表紙へ昇格させない。バーチャル小説も自身の表紙を使い、先頭メンバーの挿絵を本文から取り除かない。保存済みの元データは変更せず、EPUB を再ダウンロードすると反映する。
 - CLI とネイティブ Web の `convert.epub-engine` は既定で `auto`。外部 AozoraEpub3 がなく、`lite` も組み込まれていない場合は変換エラーになる。`epub` / `reader` / `ibooks` で Rust ネイティブ EPUB3 を使うには `convert.epub-engine=native` を指定する。`external` は外部エンジンを強制する。環境変数 `NAROU_RS_EPUB_ENGINE` で上書きでき、従来の `aozora` は `external` と同じ。
-- CLI とネイティブ Web で [FumiLoom CLI](https://github.com/geekjapan/FumiLoom/releases) を使う場合は、`fumiloom`（Windows は `fumiloom.exe`）のあるディレクトリを絶対パスで PATH に追加する。Web サーバーは PATH の変更後に再起動する。`narou setting convert.epub-engine=fumiloom` または設定画面の「Global」で選択できる。1 回だけなら `NAROU_RS_EPUB_ENGINE=fumiloom narou convert 2` のように指定する。環境変数を優先する。`auto` は FumiLoom を自動選択しない。
+- CLI とネイティブ Web で [FumiLoom CLI](https://github.com/geekjapan/FumiLoom/releases) を使う場合は、`fumiloom`（Windows は `fumiloom.exe`）のあるディレクトリを絶対パスで PATH に追加する。Web サーバーは PATH の変更後に再起動する。`narou_rs setting convert.epub-engine=fumiloom` または設定画面の「Global」で選択できる。bash で 1 回だけなら `NAROU_RS_EPUB_ENGINE=fumiloom narou_rs convert 2` のように指定する。有効な環境変数を優先し、続いてローカル設定、グローバル設定の順に参照する。`auto` は FumiLoom を自動選択しない。
   - 対象端末は `epub` / `reader` / `ibooks`。Kobo と MOBI は従来の自動選択を使う。Worker では利用できない。
   - UTF-8 の一時原稿を渡し、`enable_yokogaki` に従って縦横を指定する。テキスト入力では冒頭の書名・著者・空行・本文という形式を書誌として扱う。先頭 2 行が文末記号（。！？）で終わる場合や注記を含む場合は本文として残す。柱と一部の装飾は省略し、前後書きの内容は残す。区切り線は星印で表す。保存用テキストにはこの調整を加えない。
-  - 挿絵有効時は作業領域内の参照画像だけを渡す。v0.1.0 では静止 PNG・ベースライン JPEG で各 8 MiB、合計 32 MiB、128 枚まで。[画像の制約](https://github.com/geekjapan/FumiLoom/blob/v0.1.0/docs/RESOURCES.md)も参照。表紙は先頭画像として扱い、専用の表紙指定は [FumiLoom #72](https://github.com/geekjapan/FumiLoom/issues/72) で追跡する。
+  - 挿絵有効時は作業領域内の参照画像だけを渡す。静止 PNG・ベースライン JPEG で各 8 MiB、合計 32 MiB、128 枚まで。標準 XMP 付き JPEG には [FumiLoom v0.1.1](https://github.com/geekjapan/FumiLoom/releases/tag/v0.1.1) 以降を使う。v0.1.1 では最初のフレーム前に標準 XMP を 1 件だけ含められる。Exif・拡張 XMP は対象外。画像のメタデータは EPUB に残るため、配布前に内容を確認する。[画像の制約](https://github.com/geekjapan/FumiLoom/blob/v0.1.1/docs/RESOURCES.md)も参照。
+  - narou.rs は FumiLoom の `--web-novel` を指定せず、表紙を先頭画像として扱う。
   - 警告は `[WARNING] FumiLoom` と表示する。CLI がない場合、変換失敗時、出力の ZIP・OPF・本文の構造検査に失敗した場合は、既存 EPUB を維持し、別のエンジンへ切り替えない。[検証用の原稿と確認手順](docs/fumiloom.md)も参照。
-- ネイティブ EPUB は `mimetype`(無圧縮先頭) + `META-INF/container.xml` + `item/standard.opf`(OPF v3.0, `page-progression-direction="rtl"`) + `item/nav.xhtml`(目次) + 章/話単位の本文 XHTML(縦書き `vrtl`) + タイトルページ + `book-style.css` で構成。注記→XHTML(改頁/区切り線/大中見出し/柱/前書き後書き/字下げ地付き/ルビ/縦中横/傍点傍線/太字斜体取消線/外字/挿絵/URL)、外字は Unicode マッピング＋未解決は代替文字、フォント埋め込みは既定 OFF (`convert.epub-embed-font=true` で ON)。`dc:identifier` は `toc_url` 由来の決定論的 `urn:uuid`、`dcterms:modified` は入力ファイル更新時刻。OPF を `item/standard.opf` 固定にし `</metadata>` を保持するため、既存 `convert.add-dc-subject-to-epub` の後処理がネイティブ EPUB にもそのまま効く。実機の `~/run/narou_rs` で短編・連載・カクヨム計8作品を変換し epubcheck 5.3.0 で 0 エラー/0 警告を確認済み。
+- ネイティブ EPUB は `mimetype`(無圧縮先頭) + `META-INF/container.xml` + `item/standard.opf`(OPF v3.0, `page-progression-direction="rtl"`) + `item/nav.xhtml`(目次) + 章/話単位の本文 XHTML(縦書き `vrtl`) + タイトルページ + `book-style.css` で構成。注記→XHTML(改頁/区切り線/大中見出し/柱/前書き後書き/字下げ地付き/ルビ/縦中横/傍点傍線/太字斜体取消線/外字/挿絵/URL)、外字は Unicode マッピング＋未解決は代替文字、フォント埋め込みは既定 OFF (`convert.epub-embed-font=true` で ON)。`dc:identifier` は `toc_url` 由来の決定論的 `urn:uuid`、`dcterms:modified` は入力ファイル更新時刻。`convert.add-dc-subject-to-epub` は `META-INF/container.xml` の `rootfile` を参照し、ネイティブの `item/standard.opf` と FumiLoom の `EPUB/book.opf` のどちらにもタグを追加できる。実機の `~/run/narou_rs` で短編・連載・カクヨム計8作品を変換し epubcheck 5.3.0 で 0 エラー/0 警告を確認済み。
 
 ---
 
@@ -682,6 +683,7 @@ narou setting name         # 読み取り
 | `convert.no-open` | boolean | 変換後にフォルダを開かない |
 | `convert.inspect` | boolean | 常に調査ログ表示 |
 | `convert.multi-device` | multiple | 複数端末同時変換 |
+| `convert.epub-engine` | select | [EPUB エンジン](README.md#epub-エンジンの選択)。`auto`（既定） / `external` / `lite` / `native` / `fumiloom`。Web UI の「Global」タブからも蔵書ごとに設定可能 |
 | `convert.filename-to-ncode` | boolean | 出力ファイル名にNコード使用 |
 | `convert.make-zip` | boolean | i文庫 ZIP 作成 |
 | `download.interval` | float | 話間DL ウェイト (秒) |
