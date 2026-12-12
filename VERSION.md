@@ -3,6 +3,13 @@
 各バージョンの主な変更点です。網羅的な差分は各節の compare リンクを参照してください。
 コマンド互換性や未完了項目は [`COMMANDS.md`](COMMANDS.md)、導入と操作は [`README.md`](README.md) を参照してください。
 
+## 未リリース（geekjapan フォーク）
+
+- CLI とネイティブ Web UI で [FumiLoom CLI](docs/fumiloom.md) を選べるようになりました。対象は `epub`・`reader`・`ibooks` です。タグを付けるときは `META-INF/container.xml` から書誌ファイルを特定します。
+- EPUB の既定動作を上流に合わせ、外部 AozoraEpub3 を優先し、見つからなければ組み込みの Lite を使います。[Rust 製エンジンと FumiLoom](README.md#epub-エンジンの選択) は明示して選択できます。
+- Linux・macOS での外部 AozoraEpub3 用の一時ファイル名対策、通信の追加再試行、作品情報の欠落項目を目次から補う処理は、[環境変数](README.md#このフォークで追加の処理を有効にする)で個別に有効化できます。
+- FumiLoom v0.1.1 の実行ファイルと Firefox を使う [E2E テスト](https://github.com/geekjapan/narou.rs/actions/workflows/fumiloom.yml)を追加しました。YAML・SQLite での変換、標準 XMP 付き JPEG の保持、変換失敗時の既存 EPUB の保護を検証します。
+
 ## v0.7.1 — Web UI からの Cookie 直接登録と仮想ディスプレイ対応
 
 - Native Web UI で並列実行を有効にした場合に、新規取得・個別更新後の自動変換ジョブが消える問題を修正しました (issue #67)。

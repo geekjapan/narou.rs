@@ -894,7 +894,7 @@ Web UI 設定画面に出る関連項目: `server-bind` / `server-basic-auth.*` 
 
 ### 8.2 セルフアップデートの variant
 
-Global タブの `self-update.variant` セレクトで、アップデート時に取得するリリースを選びます。
+Global タブの `self-update.variant` セレクトで、アップデート時に取得するリリースを選びます。取得元は [上流の GitHub Releases](https://github.com/Rumia-Channel/narou.rs/releases) です。ソースツリーの `target/` 配下と `cargo local-build` 版では更新ボタンは表示されません。[このフォークを再ビルド](README.md#2-このフォークをビルドする)してください。
 
 | 選択肢 | 保存値 | 取得するファイル |
 |--------|--------|------------------|
@@ -932,6 +932,17 @@ Global タブの `self-update.variant` セレクトで、アップデート時�
 ライブラリの管理方式は既定で YAML のままです。SQLite はこのツアー (または `.narou/storage-backend`) で明示的に選んだ場合のみ有効で、CLI では `narou_rs db verify` / `export-yaml` / `vacuum` が保守用に使えます。
 
 0.4.13 の機能ツアーには「アルファポリスの小説・作者一覧に対応」「カクヨムネクストに対応」を追加しています。無料分の取得、レンタル・契約に応じたログイン Cookie の利用、保存済み本文の保護を案内します。既読になった版のツアーは起動時に再表示せず、表示メニューから全ツアーを確認できます。
+
+### 8.5 EPUB エンジンの選択
+
+ネイティブ Web UI では「オプション」→「環境設定」から変換方法を変更できます。YAML・SQLite のどちらでも手順は共通です。
+
+1. [FumiLoom CLI を導入](docs/fumiloom.md#導入)し、Web サーバーを起動するユーザーの `PATH` に実行ファイルのディレクトリを絶対パスで追加します。変更後はサーバーを再起動します。
+2. 「一般」の `device` で `epub`、`reader`、`ibooks` のいずれかを選びます。
+3. 「Global」の `convert.epub-engine` で「FumiLoom (epub / reader / ibooks)」を選び、設定を保存します。再読み込み後も選択が残ります。
+4. 一覧で作品を選び「Convert」を実行します。コンソールで「変換処理完了」と成功件数を確認します。タグの埋め込みは「EPUBファイルを出力しました」の後に行われる場合があります。
+
+エンジンの設定は CLI と共有します。サーバーの環境変数 `NAROU_RS_EPUB_ENGINE` に有効な値がある場合は保存値より優先されます。既定は「自動 (外部があれば外部)」です。Cloudflare Workers では FumiLoom を選択できません。
 
 ---
 

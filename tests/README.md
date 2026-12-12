@@ -10,6 +10,18 @@
 cargo test -p narou_rs --test convert_parity
 ```
 
+### FumiLoom 連携の回帰テスト
+
+Linux で [FumiLoom CLI v0.1.1 を導入](../docs/fumiloom.md#導入)し、リポジトリ直下から実行します。
+
+```sh
+cargo test --locked --test fumiloom -- --include-ignored
+```
+
+`--include-ignored` は実 CLI を使う 2 件も実行します。書誌・本文、挿絵と階層目次、CLI がない場合や不正な EPUB が返る場合の既存ファイル保護を確認します。テスト用の蔵書は一時ディレクトリに作成します。
+
+Web UI の保存・再読み込み・変換は [Firefox の実行手順](../docs/fumiloom.md#ネイティブ-web-と-ci) に従ってください。[FumiLoom E2E](../.github/workflows/fumiloom.yml) は YAML と SQLite の両方でタグ追加を含む変換の完了を待ち、XMP 付き JPEG のバイト一致と EPUBCheck の結果も確認します。
+
 ### カクヨム実データとの完全一致テスト (ignored)
 
 より大規模な `kakuyomu_sample_matches_narou_rb_reference_byte_for_byte` テストは、参照用の小説データが非公開のローカルファイルであるため、既定で `--ignored` に設定されています（※ テストの無視は互換性検証の成功を意味するものではありません）。

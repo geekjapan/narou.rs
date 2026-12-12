@@ -8,7 +8,15 @@
 - 特に `regex::Regex::new(r"...").unwrap()` の直後に `.` で始まる式を書くとコンパイルエラーになる
 - セミコロンで終わらせるか変数に代入すること
 
-## Current Status (2026-08, synced with upstream v0.3.6)
+## フォークの開発状況（2026-12-12）
+
+このフォークの `Cargo.toml` は v0.7.1。未リリースの変更は [変更履歴](../VERSION.md) に、コマンドごとの対応範囲は [COMMANDS.md](../COMMANDS.md) に記載する。
+
+- [EPUB エンジンの選択](../README.md#epub-エンジンの選択) と [取得処理などの追加設定](../README.md#このフォークで追加の処理を有効にする) は、既定で上流の動作に合わせている。
+- [FumiLoom 連携](fumiloom.md) は CLI・ネイティブ Web に対応。Linux x86_64 で v0.1.1 の実 CLI、Firefox での YAML・SQLite 操作、EPUBCheck 5.3.0 による検証を実施した。[自動テストの実行手順](../tests/README.md#fumiloom-連携の回帰テスト)も参照。
+- 標準 XMP 付き JPEG で失敗した公開作品 2 作は、[FumiLoom #74](https://github.com/geekjapan/FumiLoom/issues/74) の修正後に画像を変更せず再検証済み。電子書籍リーダー実機での表示と端末送信は今回の対象外。
+
+## 過去の互換性検証（2026-08、上流 v0.3.6 同期時点）
 
 ### 変換互換性
 - **なろう**: narou.rb参照データと完全互換確認済み

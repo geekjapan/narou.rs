@@ -3,7 +3,7 @@
 narou_rs は、日本の Web 小説を取得・管理・変換する CLI / Web UI ツールです。
 外部から観測できる挙動、設定ファイル、YAML、出力形式について [narou.rb](https://github.com/whiteleaf7/narou) との互換性を重視しつつ、Rust で保守しやすく安全に実装しています。
 
-この README では、導入方法、基本操作、主な注意点をまとめます。
+このリポジトリは [Rumia-Channel/narou.rs](https://github.com/Rumia-Channel/narou.rs) のフォークです。CLI とネイティブ Web UI では、既定の EPUB 変換に加えて Rust 製の内蔵エンジンや [FumiLoom CLI](docs/fumiloom.md) を選べます。
 
 ## ドキュメント案内
 
@@ -11,6 +11,7 @@ narou_rs は、日本の Web 小説を取得・管理・変換する CLI / Web U
 - **[変更履歴 (VERSION.md)](VERSION.md)** — 各バージョンの主な変更点。
 - **[コマンド仕様 (COMMANDS.md)](COMMANDS.md)** — すべてのコマンド・オプションの互換性仕様。
 - **[Web UI 仕様 (WEBUI.md)](WEBUI.md)** — Web UI の画面・API・設定項目の詳細。
+- **[FumiLoom 連携ガイド](docs/fumiloom.md)** — v0.1.1 の導入、サンプル原稿での変換、画像の制約、検証結果。
 
 ## 謝辞
 
@@ -48,11 +49,11 @@ narou_rs は、日本の Web 小説を取得・管理・変換する CLI / Web U
 
 ## セットアップ
 
-セットアップ方法は 2 つあります。通常利用では Release 版を使ってください。Rust 環境があり、自分でビルドしたい場合はリポジトリから実行できます。
+**FumiLoom 連携を使う場合は、[このフォークをビルド](#2-このフォークをビルドする)してください。** フォークの[配布版 v0.2.10](https://github.com/geekjapan/narou.rs/releases/tag/v0.2.10) にはこの連携が含まれていません。
 
-### 1. Release からダウンロードして使う
+### 1. 上流の配布版を使う
 
-[GitHub Releases](https://github.com/Rumia-Channel/narou.rs/releases) から利用環境に合う配布 zip をダウンロードし、任意の場所に展開してください。
+[上流の GitHub Releases](https://github.com/Rumia-Channel/narou.rs/releases) から利用環境に合う配布 zip をダウンロードし、任意の場所に展開してください。
 
 配布 zip はプラットフォームごとに GPL 版（AozoraEpub3_Lite 組込み）と通常版（外部 AozoraEpub3）の 2 種類があります。`narou_rs_win_x64-GPL.zip` のように `-GPL` が付くのが GPL 版、付かないのが通常版です。GPL 版は EPUB 変換を組み込みの AozoraEpub3_Lite (GPL-3.0) で実行するため外部ツールなしで使えますが、配布物全体が GPL-3.0 の扱いになります。通常版は BSD-2-Clause で、EPUB 変換には別途 AozoraEpub3 が必要です。
 
@@ -64,6 +65,7 @@ narou/
   narou_rs_updater(.exe).new
   narou_rs_backup(.exe)
   narou_rs_login(.exe)
+  narou_rs_mcp(.exe)
   webnovel/
   preset/
   LICENSE
@@ -76,7 +78,7 @@ narou/
 
 `preset/` には EPUB 変換の設定が入っています。同梱されているのは既定値 (`AozoraEpub3.ini.default` / `custom_chuki_tag.txt.default`) だけで、利用者が編集する設定は別の名前 (`AozoraEpub3.ini` / `custom_chuki_tag.txt`) で同じフォルダに作ります。編集したいときは既定値をコピーしてください (例: `Copy-Item preset\AozoraEpub3.ini.default preset\AozoraEpub3.ini`)。利用者が作った設定は配布物に含まれないため、セルフアップデートで書き換わらず内容が残ります。設定の優先順位は「ユーザー設定 → 同梱の既定値」です。
 
-Windows 版の zip に含まれる実行ファイル (`narou_rs.exe`、`narou_rs_updater.exe.new`、`narou_rs_backup.exe`、`narou_rs_login.exe`) は Authenticode 署名済みです。署名のないバイナリはパッケージング時に検出して処理を中断するため、リリース zip に未署名の実行ファイルが含まれることはありません。
+Windows 版の zip に含まれる実行ファイル (`narou_rs.exe`、`narou_rs_updater.exe.new`、`narou_rs_backup.exe`、`narou_rs_login.exe`、`narou_rs_mcp.exe`) は Authenticode 署名済みです。署名のないバイナリはパッケージング時に検出して処理を中断するため、リリース zip に未署名の実行ファイルが含まれることはありません。
 
 どちらの版も zip の展開後の手順は同じです。`self-update.variant` は今後のセルフアップデートで取得する版を決める設定で、実行中のバイナリは切り替わりません。Web UI の設定画面 (Global タブ) で選ぶか、`narou_rs setting self-update.variant=gpl` または `narou_rs setting self-update.variant=standard` で変更できます。
 
@@ -84,15 +86,15 @@ Windows では、展開した `narou/` を `Path` に追加してから、小説
 
 ```powershell
 $narouDir = "C:\Users\your-name\Downloads\narou"
-$novelDir = "C:\Users\your-name\Documents\narou-novels"
 $narouPath = (Resolve-Path $narouDir).Path
 $currentPath = [Environment]::GetEnvironmentVariable("Path", "User")
 [Environment]::SetEnvironmentVariable("Path", "$currentPath;$narouPath", "User")
 ```
 
-`Path` の変更を反映するため、PowerShell を開き直してください。その後、小説を管理したいフォルダに移動して初期化します。
+`Path` の変更を反映するため、PowerShell を開き直してください。小説を管理したいフォルダを指定して初期化します。
 
 ```powershell
+$novelDir = "C:\Users\your-name\Documents\narou-novels"
 New-Item -ItemType Directory -Force -Path $novelDir
 Set-Location $novelDir
 narou_rs init
@@ -112,37 +114,37 @@ Windows 向けの配布バイナリで `VCRUNTIME140.dll` が見つからない�
 
 Linux 向けの配布バイナリは GitHub Actions の Ubuntu 24.04 上で `*-unknown-linux-gnu` ターゲットとしてビルドしています。古い glibc の環境では `GLIBC_2.xx not found` のようなエラーで起動できない場合があるため、その場合は利用環境上で `cargo build --release` して実行してください。
 
-### 2. リポジトリを clone して Rust で実行する
+### 2. このフォークをビルドする
 
-Rust のビルド環境を用意し、リポジトリを clone してからビルドします。
+Git と Rust（edition 2024 対応）を用意します。CLI を試す場合は次のコマンドを実行し、生成された `target/debug/` を `PATH` に追加してください。
 
-```powershell
-$workDir = "C:\Users\your-name\Documents"
-Set-Location $workDir
-git clone https://github.com/Rumia-Channel/narou.rs.git
-Set-Location .\narou.rs
-cargo build
-cargo run -- init
+```sh
+git clone https://github.com/geekjapan/narou.rs.git
+cd narou.rs
+cargo build --locked --bin narou_rs
 ```
 
-Release と同じ構成の `narou/` フォルダをリポジトリ直下に作る場合は、`cargo local-build` を使います。
+配布版と同じ構成の `narou/` フォルダを作る場合は、Node.js と rustup を用意します。初回はブラウザ用の転送モジュールに必要な `wasm-bindgen-cli` を `Cargo.lock` に合わせて導入します。
 
 ```powershell
+node scripts/build-transfer-wasm.mjs --install-bindgen
 cargo local-build         # 通常版
-cargo local-build --gpl   # GPL版（AozoraEpub3_Lite 組込み）
+# GPL 版を作る場合は上の行を cargo local-build --gpl に変更
 ```
 
-`cargo local-build` は GitHub Actions の release と同じ構成の `narou/` フォルダを作成します。release ビルドした `narou_rs(.exe)`、`narou_rs_updater(.exe).new`、`narou_rs_backup(.exe)`、`narou_rs_login(.exe)`、`webnovel/`、`preset/`、`LICENSE`、`README.md`、`Third-Party-License.md`、`commitversion` を `narou/` に配置します。
+`cargo local-build` は上記の配布 zip と同じ構成で、実行ファイルと必要なデータをリポジトリ直下の `narou/` に配置します。FumiLoom を使う場合は CLI を別途インストールしてください。
 
 未指定の場合は従来どおり通常版をビルドし、コピーレフト条項を含まない `Third-Party-License-non-GPL.md` を `Third-Party-License.md` として同梱します。`--gpl` を指定すると本体を `lite` feature 付きでビルドし、GPL 版の `Third-Party-License.md` を同梱します。いずれの場合も同じ `narou/` フォルダを再生成し、`--locked` や `--target <triple>` と併用可能です。
 
-作成された `narou/` は Release 版と同様に `Path` に追加し、小説を管理したいフォルダで `narou_rs init` を実行してください（※ `narou/` の中を作業ディレクトリにはしないでください）。
+実行ファイルのあるフォルダ（`target/debug/` または `narou/`）を `PATH` に追加し、別の小説管理用フォルダで `narou_rs init` を実行してください。FumiLoom や Rust の内蔵エンジンを使う場合、AozoraEpub3 の場所は空欄のまま Enter でスキップできます。
+
+ソースツリーの `target/` 配下の実行ファイルと `cargo local-build` 版ではセルフアップデートが無効です。更新時はこのリポジトリの `main` で `git pull --ff-only` を実行し、導入時と同じ方法で再ビルドしてください。
 
 初期化時に AozoraEpub3 の場所も指定する場合は、次のように実行します。
 
 ```powershell
 $aozoraDir = "C:\Users\your-name\Documents\AozoraEpub3"
-cargo run -- init -p $aozoraDir -l 1.8
+narou_rs init -p $aozoraDir -l 1.8
 ```
 
 ## 初期化後のディレクトリ
@@ -165,11 +167,12 @@ Release 版や `cargo local-build` で作った `narou/` を使う場合は、`n
 narou_rs init
 narou_rs download "https://ncode.syosetu.com/n9669bk/"
 narou_rs update
-narou_rs convert 1
+narou_rs list
+narou_rs convert 1  # 一覧に表示された作品 ID に置き換える
 narou_rs web
 ```
 
-リポジトリから直接実行する場合は、`narou_rs` の代わりに `cargo run --` を使います。例: `cargo run -- download "https://ncode.syosetu.com/n9669bk/"`。
+初期化後は `.narou/` のある小説管理用フォルダでコマンドを実行します。
 
 ## 主要コマンド
 
@@ -239,6 +242,31 @@ narou_rs convert 1
 narou_rs convert 1 --inspect
 narou_rs convert .\input.txt --enc shift_jis
 ```
+
+### EPUB エンジンの選択
+
+このフォークの CLI とネイティブ Web UI では、`convert.epub-engine` で変換方法を選べます。
+
+| 設定値 | 動作 |
+|---|---|
+| `auto`（既定） | 外部 AozoraEpub3 を優先。見つからなければ組み込みの Lite を使用。どちらも使えない場合はエラー |
+| `external` | 外部 AozoraEpub3 を使用 |
+| `lite` | 組み込みの AozoraEpub3_Lite を使用（`lite` feature が必要） |
+| `native` | このフォークの Rust 製 EPUB3 エンジンを使用 |
+| `fumiloom` | `PATH` 上の FumiLoom CLI を使用 |
+
+`native` と `fumiloom` は `epub`・`reader`・`ibooks` 向けです。Kobo・MOBI の変換ではこの 2 つを指定しても `auto` と同じ選択になります。
+
+[FumiLoom CLI v0.1.1](https://github.com/geekjapan/FumiLoom/releases/tag/v0.1.1) を展開し、実行ファイルのあるディレクトリを絶対パスで `PATH` に追加します。初期化済みの蔵書で、次の例の `1` を一覧の作品 ID に置き換えて実行してください。
+
+```sh
+fumiloom version
+narou_rs setting device=epub convert.epub-engine=fumiloom
+narou_rs list
+narou_rs convert 1 --no-open
+```
+
+エンジンはユーザー共通の設定で、`narou_rs setting convert.epub-engine=auto` で既定に戻せます。環境変数 `NAROU_RS_EPUB_ENGINE` に有効な値があればそちらが優先されます。作品をダウンロードせずに試す方法や Web UI での設定は [FumiLoom 連携ガイド](docs/fumiloom.md) を参照してください。
 
 ### Web UI
 
@@ -396,6 +424,16 @@ narou_rs download https://kakuyomu.jp/works/2912051601247823656
 - `update` は `general_lastup`、差分 cache、strong update、freeze などの挙動を持ちます。
 - `web` は localhost 利用を基本にしています。非 loopback で公開する場合は認証設定を行ってください。
 - Windows では `narou_rs web --hide-console` でコンソールを出さずに起動し、タスクトレイから `終了` / `再起動` を選べます。
+
+### このフォークで追加の処理を有効にする
+
+上流の既定動作を保ちながら、必要な処理だけを `narou_rs` の起動時に有効にできます。
+
+| 環境変数 | 有効になる処理 |
+|---|---|
+| `NAROU_RS_AOZORA_SAFE_NAMES=1` | Linux・macOS で外部 AozoraEpub3 が扱いにくい文字を含むパスに一時ファイル名を使用。Windows では既定で有効 |
+| `NAROU_RS_HTTP_RETRY=1` | 通信エラーや HTTP 500・502・504 のとき、2 秒、5 秒、10 秒待って追加で再試行 |
+| `NAROU_RS_TOC_FALLBACK=1` | 取得済みの作品情報に足りないタイトル・著者・あらすじ・タグを目次から補完 |
 
 ## 注意点
 
