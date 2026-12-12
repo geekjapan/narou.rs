@@ -563,7 +563,7 @@ Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Cl
 - `--make-zip` / `convert.make-zip=true` と `device=ibunko` を direct convert に接続し、i文庫 ZIP を生成できるようにした。ZIP には本文 `.txt`・`挿絵/*`・`cover.*` を同梱し、`sample\\novel` で ZIP/EPUB 併産を確認済み
 - `--no-zip` / `convert.no-zip=true` も direct convert に反映し、`sample\\novel` で `--make-zip --no-zip 3` 実行時は EPUB のみ残ることを確認済み
 - `--verbose` 未指定時は AozoraEpub3 / kindlegen の標準出力を抑止し、指定時のみ透過表示する。`sample\\novel` で `device: epub` の通常変換では AozoraEpub3 行が出ず、`--verbose` 付きでは `Detected encoding = UTF-8` / `変換開始` が表示されることを確認済み
-- `convert.add-dc-subject-to-epub=true` 時は DB タグから `convert.dc-subject-exclude-tags` を除いた値を EPUB 内 `standard.opf` の `<dc:subject>` へ埋め込む。DB lookup のみで判定するため小説 ID `0` でも Ruby版同様に tags を拾える。除外設定未作成時は Ruby版同様 `404,end` を自動保存し、`sample\\novel` で `alpha` タグだけが埋め込まれ `end` は除外されることを確認済み
+- `convert.add-dc-subject-to-epub=true` 時は DB タグから `convert.dc-subject-exclude-tags` を除いた値を EPUB 内の `META-INF/container.xml` が指す OPF の `<dc:subject>` へ埋め込む。DB lookup のみで判定するため小説 ID `0` でも Ruby版同様に tags を拾える。除外設定未作成時は Ruby版同様 `404,end` を自動保存し、`sample\\novel` で `alpha` タグだけが埋め込まれ `end` は除外されることを確認済み
 - direct `convert` 後の端末送信は従来の compat 経路と同じ `send_file_to_device` helper へ揃えた。`sample\\novel` の `device: epub` 経路では副作用なく通ることを確認したが、Kindle/Kobo/Reader 実機での最終検証までは未了
 - `convert.copy-to` / `convert.copy_to` と `convert.copy-to-grouping` の device/site グルーピングも direct convert へ接続し、`sample\\novel` で `device=epub` + `copy-to-grouping=device,site` のコピー先生成を確認済み
 - `convert.copy-zip-to` も direct convert へ接続し、`sample\\novel` で `--make-zip 3` 実行時に ZIP のコピー出力を確認済み
@@ -591,6 +591,11 @@ Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Cl
 - Worker のストリーミング EPUB も共通設定から横書き・挿絵の有無・濁点フォント・行高を反映し、CSS / フォント資産を実際に埋め込む。本文・XHTML・画像は immutable stage から順に供給し、完成 EPUB・全話本文・全画像を保持しない。表紙画像も処理結果を stage に固定して書き出しで再利用する。変換 API の端末指定は EPUB のみ受理し、非対応端末と個別 `enable_inspect` は明示的に拒否する。
 - 表紙候補は作品ルートの `cover.jpg` → `cover.png` → `cover.jpeg` の順で探す。Worker は明示的な表紙だけを選び、本文の先頭の挿絵を表紙へ昇格させない。バーチャル小説も自身の表紙を使い、先頭メンバーの挿絵を本文から取り除かない。保存済みの元データは変更せず、EPUB を再ダウンロードすると反映する。
 - CLI とネイティブ Web の `convert.epub-engine` は既定で `auto`。外部 AozoraEpub3 がなく、`lite` も組み込まれていない場合は変換エラーになる。`epub` / `reader` / `ibooks` で Rust ネイティブ EPUB3 を使うには `convert.epub-engine=native` を指定する。`external` は外部エンジンを強制する。環境変数 `NAROU_RS_EPUB_ENGINE` で上書きでき、従来の `aozora` は `external` と同じ。
+- CLI とネイティブ Web で [FumiLoom CLI](https://github.com/geekjapan/FumiLoom/releases) を使う場合は、`fumiloom`（Windows は `fumiloom.exe`）のあるディレクトリを絶対パスで PATH に追加する。Web サーバーは PATH の変更後に再起動する。`narou setting convert.epub-engine=fumiloom` または設定画面の「Global」で選択できる。1 回だけなら `NAROU_RS_EPUB_ENGINE=fumiloom narou convert 2` のように指定する。環境変数を優先する。`auto` は FumiLoom を自動選択しない。
+  - 対象端末は `epub` / `reader` / `ibooks`。Kobo と MOBI は従来の自動選択を使う。Worker では利用できない。
+  - UTF-8 の一時原稿を渡し、`enable_yokogaki` に従って縦横を指定する。テキスト入力では冒頭の書名・著者・空行・本文という形式を書誌として扱う。先頭 2 行が文末記号（。！？）で終わる場合や注記を含む場合は本文として残す。柱と一部の装飾は省略し、前後書きの内容は残す。区切り線は星印で表す。保存用テキストにはこの調整を加えない。
+  - 挿絵有効時は作業領域内の参照画像だけを渡す。v0.1.0 では静止 PNG・ベースライン JPEG で各 8 MiB、合計 32 MiB、128 枚まで。[画像の制約](https://github.com/geekjapan/FumiLoom/blob/v0.1.0/docs/RESOURCES.md)も参照。表紙は先頭画像として扱い、専用の表紙指定は [FumiLoom #72](https://github.com/geekjapan/FumiLoom/issues/72) で追跡する。
+  - 警告は `[WARNING] FumiLoom` と表示する。CLI がない場合、変換失敗時、出力の ZIP・OPF・本文の構造検査に失敗した場合は、既存 EPUB を維持し、別のエンジンへ切り替えない。[検証用の原稿と確認手順](docs/fumiloom.md)も参照。
 - ネイティブ EPUB は `mimetype`(無圧縮先頭) + `META-INF/container.xml` + `item/standard.opf`(OPF v3.0, `page-progression-direction="rtl"`) + `item/nav.xhtml`(目次) + 章/話単位の本文 XHTML(縦書き `vrtl`) + タイトルページ + `book-style.css` で構成。注記→XHTML(改頁/区切り線/大中見出し/柱/前書き後書き/字下げ地付き/ルビ/縦中横/傍点傍線/太字斜体取消線/外字/挿絵/URL)、外字は Unicode マッピング＋未解決は代替文字、フォント埋め込みは既定 OFF (`convert.epub-embed-font=true` で ON)。`dc:identifier` は `toc_url` 由来の決定論的 `urn:uuid`、`dcterms:modified` は入力ファイル更新時刻。OPF を `item/standard.opf` 固定にし `</metadata>` を保持するため、既存 `convert.add-dc-subject-to-epub` の後処理がネイティブ EPUB にもそのまま効く。実機の `~/run/narou_rs` で短編・連載・カクヨム計8作品を変換し epubcheck 5.3.0 で 0 エラー/0 警告を確認済み。
 
 ---
