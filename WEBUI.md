@@ -938,8 +938,8 @@ Global タブの `self-update.variant` セレクトで、アップデート時�
 ネイティブ Web UI では「オプション」→「環境設定」から変換方法を変更できます。YAML・SQLite のどちらでも手順は共通です。
 
 1. [FumiLoom CLI を導入](docs/fumiloom.md#導入)し、Web サーバーを起動するユーザーの `PATH` に実行ファイルのディレクトリを絶対パスで追加します。変更後はサーバーを再起動します。
-2. 「一般」の `device` で `epub`、`reader`、`ibooks` のいずれかを選びます。
-3. 「Global」の `convert.epub-engine` で「FumiLoom (epub / reader / ibooks)」を選び、設定を保存します。再読み込み後も選択が残ります。
+2. 「一般」の `device` で `epub`、`reader`、`ibooks`、`kobo`、`kindle` のいずれかを選びます。[Kobo は kepubify、Kindle の MOBI は kindlegen](docs/fumiloom.md#kobo-と-kindle-の-usb-転送) が必要です。
+3. 「Global」の `convert.epub-engine` で「FumiLoom (epub / reader / ibooks / kobo / kindle)」を選び、設定を保存します。再読み込み後も選択が残ります。
 4. 一覧で作品を選び「Convert」を実行します。コンソールで「変換処理完了」と成功件数を確認します。タグの埋め込みは「EPUBファイルを出力しました」の後に行われる場合があります。
 
 「Global」タブにある `convert.epub-engine` の保存先は蔵書ごとのローカル設定です。同じ蔵書の CLI と Web UI で設定を共有します。サーバーの環境変数 `NAROU_RS_EPUB_ENGINE` に有効な値がある場合は保存値より優先されます。既定は「自動 (外部があれば外部)」です。Cloudflare Workers では FumiLoom を選択できません。

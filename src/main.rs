@@ -485,9 +485,9 @@ fn run_sync_command(command: Commands, trace_args: Vec<String>, backtrace: bool)
         Commands::Download { .. } | Commands::Update { .. } | Commands::Csv { .. } | Commands::Author { .. } | Commands::Hidden { .. } | Commands::Virtual { .. } | Commands::Illust { .. } => {
             unreachable!()
         }
-        Commands::Mail { targets, force } => {
+        Commands::Mail { targets, force, epub } => {
             commands::mail::cmd_mail(
-                commands::mail::MailOptions { targets, force },
+                commands::mail::MailOptions { targets, force, epub },
                 &narou_rs::progress::console_sink(),
             );
             0
@@ -576,8 +576,7 @@ fn run_sync_command(command: Commands, trace_args: Vec<String>, backtrace: bool)
                     ignore_default,
                     ignore_force,
                     sink: narou_rs::progress::console_sink().as_ref(),
-                });
-                0
+                })
             }
         }
         Commands::Diff {

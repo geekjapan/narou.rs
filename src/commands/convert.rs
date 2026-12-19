@@ -35,7 +35,7 @@ pub struct ConvertOptions<'a> {
     pub sink: &'a dyn MessageSink,
 }
 
-pub fn cmd_convert(options: ConvertOptions<'_>) {
+pub fn cmd_convert(options: ConvertOptions<'_>) -> i32 {
     let ConvertOptions {
         targets,
         output,
@@ -54,7 +54,7 @@ pub fn cmd_convert(options: ConvertOptions<'_>) {
     } = options;
     if let Err(e) = narou_rs::db::init_database() {
         sink.emit(Stream::Stderr, &messages::init_db_error(e));
-        std::process::exit(1);
+        return 1;
     }
 
     // Web UI から起動された変換 (子プロセス) では、`webui.debug-mode` が ON
@@ -73,16 +73,17 @@ pub fn cmd_convert(options: ConvertOptions<'_>) {
         explicit_device,
     } = match resolve_selected_devices(make_zip, sink) {
         Ok(selected) => selected,
-        Err(()) => return,
+        Err(()) => return 1,
     };
     let encoding = match normalize_text_file_encoding_name(encoding) {
         Ok(encoding) => encoding,
         Err(message) => {
             sink.emit(Stream::Stdout, message);
-            return;
+            return 1;
         }
     };
 
+    let mut failed = false;
     for selected_device in selected_devices {
         let output_device = effective_convert_device(selected_device, no_epub, no_mobi, no_zip);
         let copy_device = effective_copy_device(selected_device, output_device);
@@ -335,6 +336,7 @@ pub fn cmd_convert(options: ConvertOptions<'_>) {
                     if create_ibunko_side_epub {
                         match create_ibunko_epub_output(
                             &private_output,
+                            Some(narou_rs::converter::device::EpubContext { title, author }),
                             narou_rs::converter::device::Device::Epub,
                             include_illust,
                             verbose,
@@ -363,6 +365,7 @@ pub fn cmd_convert(options: ConvertOptions<'_>) {
                             Ok(None) => {}
                             Err(err) => {
                                 sink.emit(Stream::Stdout, &err);
+                                continue;
                             }
                         }
                     }
@@ -423,6 +426,7 @@ pub fn cmd_convert(options: ConvertOptions<'_>) {
             }
         }
 
+        failed |= completed_count != total_count;
         sink.emit(
             Stream::Stdout,
             &messages::convert::convert_finished(completed_count, total_count),
@@ -437,6 +441,7 @@ pub fn cmd_convert(options: ConvertOptions<'_>) {
     {
         narou_rs::compat::open_directory(&dir, Some("小説の保存フォルダを開きますか"));
     }
+    i32::from(failed)
 }
 
 fn conversion_origin(id: i64) -> Result<narou_rs::application::novel_access::NovelWriteGuard, String> {
@@ -703,6 +708,7 @@ fn convert_text_target(ctx: TextConvertContext<'_>) -> bool {
             if create_ibunko_side_epub {
                 match create_ibunko_epub_output(
                     Path::new(&output_path),
+                    narou_rs::converter::device::EpubContext::for_text(&text),
                     narou_rs::converter::device::Device::Epub,
                     include_illust,
                     verbose,
@@ -927,6 +933,7 @@ fn apply_device_related_settings(
 
 fn create_ibunko_epub_output(
     primary_output_path: &Path,
+    header: Option<narou_rs::converter::device::EpubContext>,
     epub_device: narou_rs::converter::device::Device,
     include_illust: bool,
     verbose: bool,
@@ -951,6 +958,7 @@ fn create_ibunko_epub_output(
         .and_then(|stem| stem.to_str())
         .unwrap_or("output");
     let path = narou_rs::converter::device::OutputManager::new(epub_device)
+        .with_header(header)
         .with_verbose(verbose)
         .convert_file(&txt_path, output_dir, base_name, include_illust)
         .map_err(|e| e.to_string())?;

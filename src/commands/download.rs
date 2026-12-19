@@ -168,14 +168,12 @@ async fn cmd_download_inner(
                         UpdateStatus::Canceled => break,
                     }
 
-                    if opts.no_convert {
-                        after_process(&download_target, &opts, sink);
+                    let conversion = if opts.no_convert {
+                        Ok(())
                     } else {
-                        if let Err(e) = auto_convert(&dl) {
-                            sink.emit(Stream::Stdout, &messages::download::convert_error_line(e));
-                        }
-                        after_process(&download_target, &opts, sink);
-                    }
+                        auto_convert(&dl, opts.mail)
+                    };
+                    after_process(&download_target, &opts, conversion, sink);
                 }
                 Err(e) => {
                     if matches!(e, narou_rs::error::NarouError::SuspendDownload(_)) {
@@ -473,8 +471,15 @@ fn print_download_status(dl: &narou_rs::downloader::DownloadResult, sink: &Arc<d
     narou_rs::progress::emit_job_outcome(dl);
 }
 
-fn after_process(target: &str, opts: &DownloadOptions, sink: &Arc<dyn MessageSink>) {
-    if opts.mail {
+fn after_process(
+    target: &str,
+    opts: &DownloadOptions,
+    conversion: Result<(), String>,
+    sink: &Arc<dyn MessageSink>,
+) {
+    if let Err(e) = conversion {
+        sink.emit(Stream::Stdout, &messages::download::convert_error_line(e));
+    } else if opts.mail {
         match load_mail_setting() {
             Ok(setting) => {
                 if let Err(e) = send_target_with_setting(&setting, target, false, true) {
@@ -511,9 +516,12 @@ fn after_process(target: &str, opts: &DownloadOptions, sink: &Arc<dyn MessageSin
     }
 }
 
-fn auto_convert(dl: &DownloadResult) -> Result<(), String> {
+fn auto_convert(dl: &DownloadResult, wait_for_mail: bool) -> Result<(), String> {
     let write = narou_rs::native::materialization::capture_write_for_id(dl.id).map_err(|error| error.to_string())?;
     if is_web_mode() {
+        if !wait_for_mail && narou_rs::compat::load_local_setting_bool("concurrency") {
+            return super::enqueue_web_convert_job(&write, dl.id);
+        }
         return auto_convert_via_web_subprocess(&write, dl.id);
     }
     auto_convert_existing_download(&write, dl)
@@ -524,11 +532,6 @@ fn auto_convert_existing_download(write: &narou_rs::application::novel_access::N
 }
 
 fn auto_convert_via_web_subprocess(write: &narou_rs::application::novel_access::NovelWriteGuard, id: i64) -> Result<(), String> {
-    if narou_rs::compat::load_local_setting_bool("concurrency") {
-        super::enqueue_web_convert_job(write, id)?;
-        return Ok(());
-    }
-
     let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = Command::new(exe_path);
     command.arg("convert").arg("--no-open").arg(id.to_string());
@@ -614,6 +617,20 @@ mod tests {
             records.insert(id, record);
             Ok((records, ()))
         })).unwrap();
+    }
+
+    #[test]
+    fn failed_download_conversion_skips_mail_setup() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::test_support::set_current_dir_for_test(temp.path());
+        std::fs::create_dir(temp.path().join(".narou")).unwrap();
+        let opts = super::DownloadOptions {
+            targets: vec!["1".into()], force: false, no_convert: false,
+            freeze: false, remove: false, mail: true, user_agent: None,
+        };
+        let sink = narou_rs::progress::console_sink();
+        super::after_process("1", &opts, Err("conversion failed".into()), &sink);
+        assert!(!temp.path().join("mail_setting.yaml").exists());
     }
 
     #[test]

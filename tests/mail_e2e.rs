@@ -378,3 +378,46 @@ fn send_mail_rejects_plain_smtp_without_explicit_opt_in() {
         "expected explicit-opt-in error, got: {err}"
     );
 }
+
+#[test]
+fn kindle_mail_can_select_only_standard_epub_for_multiple_titles() {
+    let library = tempfile::tempdir().unwrap();
+    let root = library.path();
+    let state = root.join(".narou");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(state.join("local_setting.yaml"), "device: kindle\n").unwrap();
+    let mut records = String::new();
+    for id in 1..=2 {
+        let base = format!("[Author] Book{id}");
+        records.push_str(&format!(
+            "{id}:\n  id: {id}\n  title: Book{id}\n  author: Author\n  file_title: '{base}'\n  sitename: mock.test\n  toc_url: https://mock.test/{id}/\n  novel_type: 2\n  last_update: 2026-01-01T00:00:00Z\n"
+        ));
+        let dir = root.join("小説データ/mock.test").join(&base);
+        std::fs::create_dir_all(&dir).unwrap();
+        for ext in ["mobi", "kepub.epub"] {
+            std::fs::write(dir.join(format!("{base}.{ext}")), b"wrong format").unwrap();
+        }
+        if id == 2 {
+            std::fs::write(dir.join(format!("{base}.epub")), b"selected book").unwrap();
+        }
+    }
+    std::fs::write(state.join("database.yaml"), records).unwrap();
+    let stub = start_stub_smtp();
+    std::fs::write(root.join("mail_setting.yaml"), format!(
+        "complete: true\nfrom: sender@example.com\nto: reader@example.com\nvia_options:\n  address: 127.0.0.1\n  port: {}\n  allow_insecure: true\n  enable_starttls_auto: false\n", stub.port
+    )).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_narou_rs"))
+        .current_dir(root)
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env("NAROU_RS_LEGACY_YAML", "1")
+        .env_remove("NAROU_ENV")
+        .args(["--no-color", "mail", "--epub", "1", "2"])
+        .output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Book1.epub"), "{output:?}");
+    let raw = stub.received.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    let parsed = parse_mail(raw.as_bytes()).unwrap();
+    let attachment = find_attachment(&parsed).expect("standard EPUB attachment");
+    assert_eq!(attachment.get_body_raw().unwrap(), b"selected book");
+}

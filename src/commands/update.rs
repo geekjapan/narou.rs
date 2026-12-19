@@ -23,7 +23,7 @@ use narou_rs::compat::{
     relay_web_stream_to_console,
 };
 use narou_rs::converter::NovelConverter;
-use narou_rs::converter::device::{Device, OutputManager};
+use narou_rs::converter::device::{Device, EpubContext, OutputManager};
 use narou_rs::converter::settings::NovelSettings;
 use narou_rs::converter::user_converter::UserConverter;
 use narou_rs::db::NovelRecord;
@@ -821,8 +821,7 @@ fn process_hotentry(
     std::fs::create_dir_all(&hotentry_dir).map_err(|e| e.to_string())?;
 
     let now = chrono::Local::now();
-    let hotentry_title = now.format("hotentry %y/%m/%d %H:%M").to_string();
-    let hotentry_text = render_hotentry_text(&hotentry_title, &converted_entries, &now);
+    let (header, hotentry_text) = render_hotentry_text(&converted_entries, &now);
     let txt_path = hotentry_dir.join(now.format("hotentry_%y-%m-%d_%H%M.txt").to_string());
     std::fs::write(&txt_path, &hotentry_text).map_err(|e| e.to_string())?;
 
@@ -830,7 +829,7 @@ fn process_hotentry(
     let final_path = if device == Device::Text {
         txt_path.clone()
     } else {
-        let output_manager = OutputManager::new(device);
+        let output_manager = OutputManager::new(device).with_header(Some(header));
         let base_name = txt_path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -911,14 +910,14 @@ fn hotentry_dir_path() -> PathBuf {
 }
 
 fn render_hotentry_text(
-    hotentry_title: &str,
     entries: &[HotentryEntry],
     now: &chrono::DateTime<chrono::Local>,
-) -> String {
-    let mut output = String::new();
-    output.push_str(hotentry_title);
-    output.push('\n');
-    output.push_str("Narou.rb\n\n");
+) -> (EpubContext, String) {
+    let header = EpubContext {
+        title: now.format("hotentry %y/%m/%d %H:%M").to_string(),
+        author: "Narou.rb".to_owned(),
+    };
+    let mut output = format!("{}\n{}\n\n", header.title, header.author);
     output.push_str("［＃改ページ］\n");
     output.push_str(&format!(
         "このデータは{}頃作成されました。\n\n",
@@ -948,7 +947,7 @@ fn render_hotentry_text(
     output.push('\n');
     output.push_str(HOTENTRY_FOOTER);
     output.push('\n');
-    output
+    (header, output)
 }
 
 
@@ -1706,6 +1705,15 @@ mod tests {
     use narou_rs::progress::WS_LINE_PREFIX;
     use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn hotentry_ebook_metadata_matches_the_text_header() {
+        let now = chrono::Local::now();
+        let (header, text) = super::render_hotentry_text(&[], &now);
+        assert_eq!(header.title, now.format("hotentry %y/%m/%d %H:%M").to_string());
+        assert_eq!(header.author, "Narou.rb");
+        assert!(text.starts_with(&format!("{}\nNarou.rb\n\n［＃改ページ］", header.title)));
+    }
 
     #[test]
     fn abort_if_interrupted_returns_err_when_flag_is_set() {

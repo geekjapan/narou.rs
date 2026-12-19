@@ -64,6 +64,7 @@ fn failed_fumiloom_preserves_the_previous_book_without_fallback() {
             fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let out = convert(root).env("PATH", root).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
         let log = String::from_utf8_lossy(&out.stdout);
         assert!(log.contains("FumiLoom") && log.contains(reason), "{out:?}");
         assert_eq!(fs::read(&previous).unwrap(), b"previous");
@@ -144,6 +145,8 @@ fn real_fumiloom_keeps_illustrations_and_chapter_navigation() {
             "絵本\n著者\n\n",
             "［＃３字下げ］［＃大見出し］第一章［＃大見出し終わり］\n",
             "［＃３字下げ］［＃中見出し］第一話［＃中見出し終わり］\n",
+            "［＃ここから前書き］\n前置きです。\n［＃ここで前書き終わり］\n",
+            "｜港《みなと》へ。［＃ここから後書き］\n結びです。\n［＃ここで後書き終わり］\n",
             "本文\n［＃区切り線］\n［＃挿絵（挿絵/1.png）入る］\n",
         ),
     )
@@ -177,10 +180,43 @@ fn real_fumiloom_keeps_illustrations_and_chapter_navigation() {
         }
     }
     assert_eq!(xhtml.matches("<img ").count(), 2, "{xhtml}");
-    assert!(xhtml.contains("＊　＊　＊"));
+    assert_eq!(opf.matches("cover-image").count(), 1, "{opf}");
+    assert!(xhtml.contains("<hr") && !xhtml.contains("＊　＊　＊"), "{xhtml}");
+    assert!(xhtml.contains(r#"class="preface""#) && xhtml.contains("前置きです。"), "{xhtml}");
+    assert!(xhtml.contains(r#"class="afterword""#) && xhtml.contains("結びです。"), "{xhtml}");
+    assert!(xhtml.contains("<rt>みなと</rt>") && !xhtml.contains("［＃"), "{xhtml}");
     assert!(
         fs::read_to_string(root.join("book.txt"))
             .unwrap()
             .contains("［＃区切り線］")
     );
+}
+
+#[test]
+fn convert_reports_partial_failure_and_finishes_the_remaining_work() {
+    let dir = library();
+    let root = dir.path();
+    fs::write(root.join("input.txt"), TEXT).unwrap();
+    let out = cli(root, &["convert", "999999", "input.txt", "--no-open", "--no-epub"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1/2件"), "{out:?}");
+}
+
+#[test]
+fn failed_device_keeps_the_nonzero_status_after_another_device_succeeds() {
+    let dir = library();
+    let root = dir.path();
+    fs::write(root.join("input.txt"), TEXT).unwrap();
+    assert!(cli(root, &["setting", "convert.multi-device=kindle,epub"])
+        .output().unwrap().status.success());
+    let out = convert(root)
+        .env("PATH", root)
+        .env("NAROU_RS_EPUB_ENGINE", "native")
+        .output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let log = String::from_utf8_lossy(&out.stdout);
+    assert!(log.contains("0/1件") && log.contains("1/1件"), "{out:?}");
+    assert!(root.join("book.epub").is_file());
 }

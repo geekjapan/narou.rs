@@ -10,10 +10,14 @@ use super::device::EpubContext;
 use crate::error::{NarouError, Result};
 
 pub(super) fn executable() -> Option<PathBuf> {
+    executable_on_path("fumiloom")
+}
+
+pub(super) fn executable_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(format!("fumiloom{}", std::env::consts::EXE_SUFFIX)))
+        .map(|dir| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
         .find(|path| {
             let Ok(metadata) = path.metadata() else {
                 return false;
@@ -97,7 +101,7 @@ pub(super) fn convert(
     let assets = work.path().join("images");
     fs::create_dir(&assets)?;
     if include_illust {
-        stage_images(&book.body, output, &assets)?;
+        stage_images(&book.body, input.parent().unwrap_or(output), &assets)?;
     }
     fs::write(work.path().join("book.txt"), &book.body)?;
     let mut command = Command::new(tool);
@@ -111,6 +115,7 @@ pub(super) fn convert(
             "book.txt",
             "--from",
             "aozora",
+            "--web-novel",
             "--encoding",
             "utf-8",
             "--to",

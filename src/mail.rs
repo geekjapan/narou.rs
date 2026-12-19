@@ -198,10 +198,22 @@ pub fn send_target_with_setting_interruptible(
     force: bool,
     interrupted: Option<&AtomicBool>,
 ) -> std::result::Result<bool, String> {
+    send_target_for_device(setting, target, send_all, force, crate::compat::current_device(), interrupted)
+}
+
+pub fn send_target_for_device(
+    setting: &MailSetting,
+    target: &str,
+    send_all: bool,
+    force: bool,
+    device: Option<crate::converter::device::Device>,
+    interrupted: Option<&AtomicBool>,
+) -> std::result::Result<bool, String> {
     let target = alias_to_target(target)?;
+    let ext = device.as_ref().map_or(".epub", |d| d.ebook_file_ext());
 
     if target == "hotentry" {
-        return send_hotentry(setting, send_all, interrupted);
+        return send_hotentry(setting, send_all, ext, interrupted);
     }
 
     let record = match resolve_record(&target)? {
@@ -223,8 +235,7 @@ pub fn send_target_with_setting_interruptible(
 
     let write = crate::native::materialization::capture_write_for_record(&record)
         .map_err(|error| error.to_string())?;
-    let ext = current_device_ext().unwrap_or_else(|| ".epub".to_string());
-    let ebook_paths = get_ebook_file_paths(&record, &write, &ext)?;
+    let ebook_paths = get_ebook_file_paths(&record, &write, ext)?;
     let Some(first) = ebook_paths.first() else {
         return Ok(false);
     };
@@ -279,10 +290,10 @@ pub fn send_target_with_setting_interruptible(
 fn send_hotentry(
     setting: &MailSetting,
     send_all: bool,
+    ext: &str,
     interrupted: Option<&AtomicBool>,
 ) -> std::result::Result<bool, String> {
-    let ext = current_device_ext().unwrap_or_else(|| ".epub".to_string());
-    let Some(path) = newest_hotentry_file_path(&ext)? else {
+    let Some(path) = newest_hotentry_file_path(ext)? else {
         return Ok(false);
     };
 
@@ -770,7 +781,9 @@ pub fn newest_hotentry_file_path(ext: &str) -> std::result::Result<Option<PathBu
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with("hotentry_") && name.ends_with(ext) {
+        if name.starts_with("hotentry_") && name.ends_with(ext)
+            && !(ext == ".epub" && name.ends_with(".kepub.epub"))
+        {
             candidates.push(path);
         }
     }
@@ -790,10 +803,6 @@ fn update_last_mail_date(
         .map_err(|error| error.to_string())?;
     if !found { return Err(format!("ID: {id}")); }
     Ok(())
-}
-
-fn current_device_ext() -> Option<String> {
-    crate::compat::current_device().map(|device| device.ebook_file_ext().to_string())
 }
 
 /// 別名表 (alias.yaml) の完全一致解決を共有実装で行う。未登録の名前は

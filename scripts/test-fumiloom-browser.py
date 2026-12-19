@@ -43,7 +43,7 @@ def seed(library, mode):
                    download_time="2026-01-01 00:00:00 +0900")
     toc = {key: record[key] for key in ("title", "author", "toc_url", "novel_type")}
     (book / "toc.yaml").write_text(json.dumps(dict(toc, subtitles=[section]), ensure_ascii=False), encoding="utf-8")
-    section["element"] = dict(data_type="text", introduction="", postscript="", body="｜港《みなと》に船が着いた。")
+    section["element"] = dict(data_type="text", introduction="旅の始まり。", postscript="旅の終わり。", body="｜港《みなと》に船が着いた。")
     (book / "本文/1 第一話.yaml").write_text(json.dumps(section, ensure_ascii=False), encoding="utf-8")
     return book
 
@@ -94,7 +94,12 @@ def exercise(driver, base, library, book, tool, mode):
         opf = z.read("EPUB/book.opf").decode()
         assert "<dc:title>Mock Novel</dc:title>" in opf and "<dc:subject>probe</dc:subject>" in opf
         assert "第一話" in z.read("EPUB/nav.xhtml").decode()
-        assert any("<rt>みなと</rt>" in z.read(n).decode() for n in z.namelist() if n.endswith(".xhtml"))
+        assert opf.count("cover-image") == 1
+        pages = "".join(z.read(n).decode() for n in z.namelist() if n.endswith(".xhtml"))
+        assert "<rt>みなと</rt>" in pages and "<hr" in pages
+        assert 'class="preface"' in pages and "旅の始まり。" in pages
+        assert 'class="afterword"' in pages and "旅の終わり。" in pages
+        assert "［＃" not in pages
         cover = XMP_COVER.read_bytes()
         assert b"http://ns.adobe.com/xap/1.0/\x00" in cover
         images = [n for n in z.namelist() if n.lower().endswith((".jpg", ".jpeg"))]
