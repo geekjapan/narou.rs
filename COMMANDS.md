@@ -155,7 +155,7 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 - `-n`/`--no-convert`: 変換スキップ
 - `-z`/`--freeze`: DL完了後に自動凍結 (`--freeze` は `--remove` より優先)
 - `-r`/`--remove`: DL+変換後にDBから削除（ファイルは残る）
-- `-m`/`--mail`: 変換後に `mail` コマンドと同じ helper で送信。設定未作成時は `mail_setting.yaml` を生成し、注意メッセージも Ruby版に寄せた
+- `-m`/`--mail`: 自動変換を行う場合は Web の並列処理時も完了を待ち、変換に失敗した作品はメールを送信しない。設定未作成時は `mail_setting.yaml` を生成し、注意メッセージも Ruby版に寄せた
 - DL後の自動変換は `update` と同じ共通変換経路を使い、`convert.multi-device` / `convert.copy-to` / `convert.copy-to-grouping` を反映する
 - 引数なしでインタラクティブモード (stdin から URL 入力、TTY時のみ)
 - 凍結チェック: Ruby版と同じ `.narou/freeze.yaml` を優先し、移行互換として `frozen` タグも補助的に認識して凍結済み小説をスキップ
@@ -284,7 +284,7 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 - download/update 共通の差分退避は旧目次のファイル名を参照する。各話の題名変更でも SQLite の旧本文を `本文/cache/` へ保存し、新題名で更新した後の差分なし再更新・章題変更も処理できる（issue #32）。保存先を `diff` が参照する Ruby版互換の `cache/` に統一
 - `SuspendDownload` 発生時は通常失敗ではなくバッチ全体の中断として扱うように修正
 - `auto-add-tags` 設定対応。site YAML の `tags` パターンから取得したタグをDBタグへ自動追加
-- `hotentry` / `hotentry.auto-mail` 設定のうち、hotentry の新着話収集・統合テキスト生成・device に応じた変換・`copy-to`・端末送信・mail までは実装済み
+- `hotentry` / `hotentry.auto-mail` 設定のうち、hotentry の新着話収集・統合テキスト生成・device に応じた変換・`copy-to`・端末送信・mail までは実装済み。電子書籍変換には統合テキストと同じ日時入り書名と著者名（Narou.rb）を渡す
 - `confirm_over18?` 相当として、R18 サイトで承諾した場合は global `over18: true` を保存し、以後は再確認しない。`over18: false` を明示設定した場合は Ruby版同様に再確認せず中止し、ハーメルンは site YAML の R18 マーカー検出でも同じ分岐を通す
 - ソートキーバリデーション（不正キーでエラー+終了コード127）
 - `setting update.sort-by` の select 値を Ruby版 `Narou::UPDATE_SORT_KEYS` と同期済み
@@ -521,6 +521,8 @@ Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Cl
 
 > 小説を変換します。管理小説以外にテキストファイルも変換可能
 
+終了コードは全端末で全件成功すると 0、変換に 1 件でも失敗すると 1。失敗後も残りの対象と端末を処理し、端末ごとに成功件数を表示する。個別の失敗を終了コードに反映するのは Rust 版の拡張。
+
 | オプション | 短縮 | 型 | デフォルト | 説明 | Rust |
 |-----------|------|-----|-----------|------|:----:|
 | `--output FILE` | `-o` | string | — | 出力ファイル名指定 | ✅ |
@@ -532,7 +534,7 @@ Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Cl
 | `--no-zip` | — | flag | false | ZIP 作成スキップ | ✅ |
 | `--no-open` | — | flag | false | 出力フォルダを開かない | ✅ |
 | `--inspect` | `-i` | flag | false | 小説状態調査ログ表示 | ✅ |
-| `--verbose` | `-v` | flag | false | AozoraEpub3/kindlegen 標準出力表示 | ✅ |
+| `--verbose` | `-v` | flag | false | AozoraEpub3/kindlegen/kepubify 標準出力表示 | ✅ |
 | `--ignore-default` | — | flag | false | default.* 設定を無視 | ✅ |
 | `--ignore-force` | — | flag | false | force.* 設定を無視 | ✅ |
 | targets | | Vec\<String\> | — | ID/タイトル/ファイルパス/標準入力 | ✅ |
@@ -558,7 +560,7 @@ Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Cl
 - `--no-open` と `convert.no-open=true` を direct convert に反映し、既定では最初に生成した出力ファイルの保存フォルダを開く
 - `device` 設定が `text` 以外なら direct convert でも `OutputManager` 経由で ebook を生成し、`--no-epub` と `convert.no-epub=true` があれば Ruby版同様 txt のみに戻す
 - `device=kindle` かつ `--no-mobi` / `convert.no-mobi=true` の場合は kindlegen を呼ばず EPUB 出力へ切り替える。`sample\\novel` で `device: kindle` を一時設定して `convert --no-mobi 3` の `.epub` 出力を確認済み
-- kindlegen の探索は AozoraEpub3 同梱 / PATH / Windows の Kindle Previewer 3 同梱版を順に見るようにし、Ruby版同様 exit code 2 のみをエラー扱いに寄せた。`sample\\novel` で `device: kindle` の通常変換から `.mobi` 出力まで確認済み
+- kindlegen の探索は AozoraEpub3 同梱 / Windows の Kindle Previewer 3 同梱版 / PATH の順。終了コード 0 と警告の 1 を受け付ける。`sample\\novel` で `device: kindle` の通常変換から `.mobi` 出力まで確認済み
 - `--no-strip` を `OutputManager` まで通し、通常の Kindle 変換では kindlegen 後に SRCS セクションを除去するようにした。`sample\\novel` で stripped `.mobi` が 1,676,009 bytes、`--no-strip` 時は 4,176,001 bytes となりサイズ差を確認済み
 - `--make-zip` / `convert.make-zip=true` と `device=ibunko` を direct convert に接続し、i文庫 ZIP を生成できるようにした。ZIP には本文 `.txt`・`挿絵/*`・`cover.*` を同梱し、`sample\\novel` で ZIP/EPUB 併産を確認済み
 - `--no-zip` / `convert.no-zip=true` も direct convert に反映し、`sample\\novel` で `--make-zip --no-zip 3` 実行時は EPUB のみ残ることを確認済み
@@ -584,6 +586,8 @@ Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Cl
 - HTML 由来の story / section では Ruby版同様に `()` の暗黙ルビ推測を行わず、HTML `<ruby>` は `to_aozora` 経由の明示ルビとして保持する。`text` / `text/plain` / textfile では従来どおり `()` 暗黙ルビを処理する
 - Windows の `\\?\\C:\\...\\AozoraEpub3.jar` 形式パスは Java classpath にそのまま渡すと失敗するため、Ruby版同様に jar の basename を current_dir 基準で渡すよう修正した。`sample\\novel` で `device=epub` 実変換と `--no-epub` 抑止を確認済み
 - `〜` / `～` / `−` / `‼` / `⁇` / `⁈` / `⁉` / variation selector などがパスに含まれる場合、外部 AozoraEpub3 に安全な一時ファイル名で渡し、生成後に本来のファイル名へ戻す（Windows では既定で有効。Linux / macOS では `NAROU_RS_AOZORA_SAFE_NAMES=1` で有効）。CP932/Windows-31J で表現できない文字による退避は Windows 限定。
+- 外部 AozoraEpub3 の EPUB・Kobo 出力と MOBI 用の中間 EPUB は、一時ディレクトリで ZIP、container.xml、OPF、目次、spine の参照先と本文を検査する。書誌付きなら OPF と扉の書名・著者も照合する（ルビ・外字注記は表示形が異なるため完全一致の対象外）。失敗時は理由を表示し、既存の本を残す。失敗した EPUB はコピー・送信・MOBI 変換に使わない。
+- テキスト原稿に書誌を付ける場合は、先頭から書名、著者、空行、本文の順に書く。Java 版 1.1.1b34Q ではこの空行がなくなると、見出しや話数にかかわらず短編で OPF が欠けたり、書名がファイル名に変わったりする。外部変換用の一時原稿では、区切りが消えた場合に著者の直後へ `［＃改ページ］` を補う。書誌と判定できない場合はファイル名を仮の書名にして冒頭から本文を残す。保存用テキストは変更しない。
 - AozoraEpub3-JDK21 (1.6.x) は出力ファイルが `-dst` の **実パス** 配下かを検査するため、`-dst` が junction / シンボリックリンク / 8.3 短縮名 を含む形だと、実際には同じ場所でも `java.io.IOException: 出力パスが許可されたディレクトリ外です` で失敗する (検査は出力ファイルが未生成の時点で字句的に正規化したパスと比較されるため)。narou は `-dst` と入力パスを実パスへ解決してから渡す (一時ワークスペース使用時・通常出力時とも)。一時ワークスペースが `%TEMP%` 配下にある場合も同じ理由で失敗していた
 - `lite` feature を有効にすると、`convert.epub-engine=lite` で組み込み AozoraEpub3_Lite を選べる。EPUB 生成は MOBI の中間 EPUB も含め、自動設定のとき外部 AozoraEpub3 を優先し、見つからなければ Lite で生成する。MOBI の生成には kindlegen が必要。 **Java 版と同じ資産と組み立て**: `aozoraepub3dir` があれば `chuki_*.txt` (narou カスタム注記込み)・`gaiji/*.ttf`・`AozoraEpub3.ini` を読み、無ければ同梱の `preset/AozoraEpub3.ini.default` と `preset/custom_chuki_tag.txt.default` で同じフラグを再現する（利用者が `preset/AozoraEpub3.ini` / `preset/custom_chuki_tag.txt` を作っている場合はそちらが優先される。利用者設定は配布物に含まれないためセルフアップデートで消えない）（外字フォントだけは同梱できないので入らない）。Lite の公開パイプライン (`collect_assets` / `decorate_image_tags` / `reflow_image_sections` / `build_title_page_markup` / `append_gaiji_assets` / `build_metadata`) を CLI と同じ順で使う。挿絵は書き出し時に 1 枚ずつ読み、Java と同じ前処理 (余白除去・リサイズ・回転) をかける。実データ検証: 検証用ライブラリの n0421du (401セクション) で Java 版 `AozoraEpub3.jar` の出力と **422/423 ファイルがバイト完全一致**（`aozoraepub3dir` 未設定でも **419/423**）、挿絵入りでも **425/426 がバイト完全一致**。残差は `dcterms:modified` のみ (Java はローカル時刻に `Z`、Lite は UTC) 濁点フォント (`vertical_font_with_dakuten.css` + `DMincho.ttf`) は外部ツールと同じ内容を組み込みエンジンにも渡す。設定 `convert.epub-font` = `auto`(濁点注記のある小説だけ)/`always`(本文全体を DMincho、`U+3000` を描けない Reader 向け) で選ぶ。組み込みエンジンは narou カスタム CSS (`denshokyo_font.css` = 電書協レイアウトの `font.css` 相当) を **常に** EPUB へ同梱する。これが無いと `.half_em_space` (二分アキ)・行高・前書き/後書きの装飾が効かず、`enable_half_indent_bracket` を有効にしても見た目が変わらない (2026-10 修正、issue #42)。
 - 挿絵の自動回転は `convert.rotate-image` (`auto`/`0`/`1`/`2`) で制御する。`auto` (既定) は AozoraEpub3.ini の `RotateImage` に従い、`0` は回転しない、`1`/`2` は横長挿絵を +90°/−90°。組み込みエンジン・外部 `AozoraEpub3_Lite.exe` (`-i` で差し替えた一時 INI を渡す。インストール先の INI は書き換えない)・Worker の `download.epub` に効く。Java 版 `AozoraEpub3.jar` は INI パス指定を持たず、インストール先 INI を書き換える方針ではないため本設定は効かない (jar で同じ挙動にするには AozoraEpub3.ini 側を変更する)
@@ -592,10 +596,11 @@ Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Cl
 - 表紙候補は作品ルートの `cover.jpg` → `cover.png` → `cover.jpeg` の順で探す。Worker は明示的な表紙だけを選び、本文の先頭の挿絵を表紙へ昇格させない。バーチャル小説も自身の表紙を使い、先頭メンバーの挿絵を本文から取り除かない。保存済みの元データは変更せず、EPUB を再ダウンロードすると反映する。
 - CLI とネイティブ Web の `convert.epub-engine` は既定で `auto`。外部 AozoraEpub3 がなく、`lite` も組み込まれていない場合は変換エラーになる。`epub` / `reader` / `ibooks` で Rust ネイティブ EPUB3 を使うには `convert.epub-engine=native` を指定する。`external` は外部エンジンを強制する。環境変数 `NAROU_RS_EPUB_ENGINE` で上書きでき、従来の `aozora` は `external` と同じ。
 - CLI とネイティブ Web で [FumiLoom CLI](https://github.com/geekjapan/FumiLoom/releases) を使う場合は、`fumiloom`（Windows は `fumiloom.exe`）のあるディレクトリを絶対パスで PATH に追加する。Web サーバーは PATH の変更後に再起動する。`narou_rs setting convert.epub-engine=fumiloom` または設定画面の「Global」で選択できる。bash で 1 回だけなら `NAROU_RS_EPUB_ENGINE=fumiloom narou_rs convert 2` のように指定する。有効な環境変数を優先し、続いてローカル設定、グローバル設定の順に参照する。`auto` は FumiLoom を自動選択しない。
-  - 対象端末は `epub` / `reader` / `ibooks`。Kobo と MOBI は従来の自動選択を使う。Worker では利用できない。
+  - `epub` / `reader` / `ibooks` は標準 EPUB を出力する。`kobo` は [kepubify](docs/fumiloom.md#kobo-と-kindle-の-usb-転送) で `.kepub.epub`、`kindle` は kindlegen で `.mobi` を生成する。Worker では利用できない。
+  - 中間 EPUB は端末ごとの一時領域に作成する。`convert.multi-device=epub,kobo,kindle` でも標準 EPUB を残す。KEPUB は本文の `koboSpan`、MOBI は PalmDB のレコード位置、MOBI ヘッダーと本文レコード数を確認してから保存する。ツールがない場合や変換失敗時は既存の本を保持する。Kindle の `--no-mobi` は標準 EPUB だけを生成し、`--no-strip` は MOBI の変換元を残す。
   - UTF-8 の一時原稿を渡し、`enable_yokogaki` に従って縦横を指定する。テキスト入力では冒頭の書名・著者・空行・本文という形式を書誌として扱う。先頭 2 行が文末記号（。！？）で終わる場合や注記を含む場合は本文として残す。柱と一部の装飾は省略し、前後書きの内容は残す。区切り線は星印で表す。保存用テキストにはこの調整を加えない。
   - 挿絵有効時は作業領域内の参照画像だけを渡す。静止 PNG・ベースライン JPEG で各 8 MiB、合計 32 MiB、128 枚まで。標準 XMP 付き JPEG には [FumiLoom v0.1.1](https://github.com/geekjapan/FumiLoom/releases/tag/v0.1.1) 以降を使う。v0.1.1 では最初のフレーム前に標準 XMP を 1 件だけ含められる。Exif・拡張 XMP は対象外。画像のメタデータは EPUB に残るため、配布前に内容を確認する。[画像の制約](https://github.com/geekjapan/FumiLoom/blob/v0.1.1/docs/RESOURCES.md)も参照。
-  - narou.rs は FumiLoom の `--web-novel` を指定せず、表紙を先頭画像として扱う。
+  - FumiLoom v0.1.1 以降の `--web-novel` を使う。表紙は `cover-image`、区切り線は `hr`、前後書きは `preface`・`afterword` として出力する。保存用の原稿は変更しない。
   - 警告は `[WARNING] FumiLoom` と表示する。CLI がない場合、変換失敗時、出力の ZIP・OPF・本文の構造検査に失敗した場合は、既存 EPUB を維持し、別のエンジンへ切り替えない。[検証用の原稿と確認手順](docs/fumiloom.md)も参照。
 - ネイティブ EPUB は `mimetype`(無圧縮先頭) + `META-INF/container.xml` + `item/standard.opf`(OPF v3.0, `page-progression-direction="rtl"`) + `item/nav.xhtml`(目次) + 章/話単位の本文 XHTML(縦書き `vrtl`) + タイトルページ + `book-style.css` で構成。注記→XHTML(改頁/区切り線/大中見出し/柱/前書き後書き/字下げ地付き/ルビ/縦中横/傍点傍線/太字斜体取消線/外字/挿絵/URL)、外字は Unicode マッピング＋未解決は代替文字、フォント埋め込みは既定 OFF (`convert.epub-embed-font=true` で ON)。`dc:identifier` は `toc_url` 由来の決定論的 `urn:uuid`、`dcterms:modified` は入力ファイル更新時刻。`convert.add-dc-subject-to-epub` は `META-INF/container.xml` の `rootfile` を参照し、ネイティブの `item/standard.opf` と FumiLoom の `EPUB/book.opf` のどちらにもタグを追加できる。実機の `~/run/narou_rs` で短編・連載・カクヨム計8作品を変換し epubcheck 5.3.0 で 0 エラー/0 警告を確認済み。
 
@@ -889,9 +894,11 @@ narou setting name         # 読み取り
 | オプション | 短縮 | 型 | デフォルト | 説明 |
 |-----------|------|-----|-----------|------|
 | `--force` | `-f` | flag | false | 全ての小説を強制送信 |
+| `--epub` | — | flag | false | 標準 EPUB だけを添付。端末設定を変更せず MOBI と KEPUB を除外する（Rust 拡張） |
 | targets | | Vec\<string\> | — | 対象。`hotentry` 指定可 |
 
 **Rust 実装**:
+- Send to Kindle 用の例は `narou_rs convert 1 --no-mobi --no-open` の成功後に `narou_rs mail --epub 1`。標準 EPUB がない作品はスキップし、別形式を送らない。
 - `mail_setting.yaml` の読み込み、未作成時の preset コピー、初回作成時の `last_mail_date` 初期化を実装
 - 設定不完全時は Ruby版同様に設定ファイルのフルパス付きでエラーを表示
 - target 省略時は `.narou/freeze.yaml` を優先しつつ `frozen` タグも補助的に認識して凍結以外の全小説を対象にし、`last_mail_date` と `new_arrivals_date` を比較して未送信分だけ送る

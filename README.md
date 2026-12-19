@@ -255,7 +255,7 @@ narou_rs convert .\input.txt --enc shift_jis
 | `native` | このフォークの Rust 製 EPUB3 エンジンを使用 |
 | `fumiloom` | `PATH` 上の FumiLoom CLI を使用 |
 
-`native` と `fumiloom` は `epub`・`reader`・`ibooks` 向けです。Kobo・MOBI の変換ではこの 2 つを指定しても `auto` と同じ選択になります。
+`native` は `epub`・`reader`・`ibooks` 向けです。Kobo・MOBI では `auto` と同じ選択になります。`fumiloom` では、[Kobo 用に kepubify、Kindle 用に kindlegen を追加](docs/fumiloom.md#kobo-と-kindle-の-usb-転送)すると、KEPUB・MOBI も生成できます。
 
 [FumiLoom CLI v0.1.1](https://github.com/geekjapan/FumiLoom/releases/tag/v0.1.1) を展開し、実行ファイルのあるディレクトリを絶対パスで `PATH` に追加します。初期化済みの蔵書で、次の例の `1` を一覧の作品 ID に置き換えて実行してください。
 

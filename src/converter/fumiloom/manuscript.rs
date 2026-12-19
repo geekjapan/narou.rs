@@ -33,12 +33,26 @@ pub(super) fn prepare(text: &str, header: bool, include_illust: bool) -> Manuscr
     };
     let mut body = String::with_capacity(text.len());
     let mut page_break = false;
-    for line in lines {
+    let skipped_header_lines = if header { 2 } else { 0 };
+    for (index, line) in lines.enumerate() {
+        if line.trim().is_empty() && body.ends_with("［＃ページの左右中央］\n") {
+            continue;
+        }
+        if include_illust && index + skipped_header_lines == 2
+            && let Some(name) = line.strip_prefix("［＃挿絵（").and_then(|s| s.strip_suffix("）入る］"))
+            && super::super::render::COVER_IMAGE_NAMES.contains(&name)
+        {
+            if !text.lines().any(|l| l.starts_with("［＃表紙（") && l.ends_with("）入る］")) {
+                body.push_str(&format!("［＃表紙（{name}）入る］\n"));
+            }
+            continue;
+        }
         if line.trim() == "［＃改ページ］" {
             page_break = !body.trim_start().is_empty();
             continue;
         }
-        if header && line.starts_with("［＃ここから柱］") && line.ends_with("［＃ここで柱終わり］")
+        if header && line.strip_prefix("［＃ここから柱］")
+            .and_then(|s| s.strip_suffix("［＃ここで柱終わり］")) == Some(title)
         {
             continue;
         }
@@ -56,16 +70,7 @@ pub(super) fn prepare(text: &str, header: bool, include_illust: bool) -> Manuscr
             body.push_str(before);
             match tag {
                 "三字下げ" => body.push_str("［＃３字下げ］"),
-                "区切り線" => body.push_str("＊　＊　＊"),
-                "ここから前書き" | "ここから後書き" if !before.is_empty() => {
-                    body.push('\n')
-                }
-                "ページの左右中央"
-                | "ここから前書き"
-                | "ここで前書き終わり"
-                | "ここから後書き"
-                | "ここで後書き終わり"
-                | "１段階大きな文字"
+                "１段階大きな文字"
                 | "大きな文字終わり"
                 | "ここから２段階小さな文字"
                 | "ここで小さな文字終わり"
@@ -123,8 +128,23 @@ mod tests {
             book.body
                 .contains("［＃３字下げ］［＃大見出し］章［＃大見出し終わり］")
         );
-        assert!(book.body.contains("｜港《みなと》へ\n\n続く"));
+        assert!(book.body.contains("｜港《みなと》へ［＃ここから後書き］\n続く"));
+        assert!(book.body.contains("［＃区切り線］"));
+        assert!(book.body.contains("［＃ページの左右中央］"));
         assert!(!book.body.contains('星'));
+    }
+
+    #[test]
+    fn explicit_cover_takes_precedence_and_centering_reaches_the_heading() {
+        let text = concat!(
+            "題\n著者\n［＃挿絵（cover.jpg）入る］\n［＃表紙（front.jpg）入る］\n",
+            "［＃ページの左右中央］\n［＃ここから柱］題［＃ここで柱終わり］\n\n\n",
+            "［＃大見出し］章［＃大見出し終わり］\n",
+        );
+        let book = prepare(text, true, true);
+        assert!(book.body.starts_with("［＃表紙（front.jpg）入る］\n"));
+        assert!(!book.body.contains("cover.jpg"));
+        assert!(book.body.contains("［＃ページの左右中央］\n［＃大見出し］"));
     }
 
     #[test]
@@ -145,6 +165,8 @@ mod tests {
         assert_eq!(book.title.as_deref(), Some("題"));
         assert_eq!(book.author.as_deref(), Some("著者"));
         assert_eq!(book.body.trim(), "前後［＃未対応］");
-        assert!(prepare(text, true, true).body.contains("cover.jpg"));
+        assert!(prepare(text, true, true).body.starts_with("［＃表紙（cover.jpg）入る］"));
+        let ordinary = "題\n著者\n［＃挿絵（挿絵/1.jpg）入る］";
+        assert!(!prepare(ordinary, true, true).body.contains("表紙"));
     }
 }

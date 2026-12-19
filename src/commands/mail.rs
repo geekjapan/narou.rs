@@ -4,12 +4,13 @@ use std::sync::{Arc, OnceLock};
 use narou_rs::application::messages::{self, MessageSink, Stream};
 use narou_rs::mail::{
     MAIL_INTERRUPTED_MESSAGE, MailSettingLoadError, ensure_mail_setting_file, load_mail_setting,
-    send_target_with_setting_interruptible,
+    send_target_for_device,
 };
 
 pub struct MailOptions {
     pub targets: Vec<String>,
     pub force: bool,
+    pub epub: bool,
 }
 
 static MAIL_INTERRUPT_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
@@ -64,12 +65,18 @@ fn cmd_mail_inner(opts: MailOptions, sink: &dyn MessageSink) -> Result<(), i32> 
         127
     })?;
 
+    let device = if opts.epub {
+        Some(narou_rs::converter::device::Device::Epub)
+    } else {
+        narou_rs::compat::current_device()
+    };
     for target in targets {
-        if let Err(e) = send_target_with_setting_interruptible(
+        if let Err(e) = send_target_for_device(
             &setting,
             &target,
             send_all,
             opts.force,
+            device,
             Some(interrupted.as_ref()),
         ) {
             if e == MAIL_INTERRUPTED_MESSAGE {

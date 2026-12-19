@@ -723,6 +723,7 @@ const MAIL_HELP: CmdHelp = CmdHelp {
     description: "\
   ・変換したEPUB/MOBIをメールで送信します。
   ・主にSend to Kindleを使うためのコマンドです。
+  ・--epub は端末設定を変えずに標準 EPUB だけを送信します。
   ・<target>で指定した小説の電子書籍データメールで送信します。
   ・<target>を省略した場合、新着があった小説を全て送信します。
   ・メールの送信設定は、mail_setting.yamlファイルを編集します。
@@ -738,13 +739,17 @@ const MAIL_HELP: CmdHelp = CmdHelp {
   ・<target>にhotentryを指定した場合、最新のhotentryを送信します。
 
   Examples:
+    narou mail --epub 6  # Kindle 設定のまま標準 EPUB を送信
     narou mail 6         # 新着関係なくメール(送信済みフラグは立つ)
 
     narou update
     narou mail           # updateで新着があった小説を全てメール
 
     narou mail --force   # 凍結済以外の全ての小説を強制的にメール(使い方に注意)",
-    options: &[opt(Some("-f"), "--force", None, "全ての小説を強制的に送信")],
+    options: &[
+        opt(Some("-f"), "--force", None, "全ての小説を強制的に送信"),
+        opt(None, "--epub", None, "標準 EPUB を添付する（MOBI・KEPUB を除外）"),
+    ],
 };
 
 const ALIAS_HELP: CmdHelp = CmdHelp {

@@ -763,6 +763,8 @@ pub enum Commands {
     },
     Mail {
         targets: Vec<String>,
+        #[arg(long)]
+        epub: bool,
         #[arg(short = 'f', long)]
         force: bool,
     },

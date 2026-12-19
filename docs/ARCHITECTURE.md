@@ -216,7 +216,7 @@ For each section:
 
 ### EPUB エンジンと FumiLoom 連携
 
-CLI とネイティブ Web の子プロセスは [device.rs](../src/converter/device.rs) でエンジンを決める。有効な `NAROU_RS_EPUB_ENGINE`、ローカル設定、グローバル設定を順に参照する。`auto` は外部 AozoraEpub3 を優先し、見つからない場合は `lite` feature 付きビルドで組み込みエンジンを使う。`native` と `fumiloom` を選択できる端末は `epub`・`reader`・`ibooks`。
+CLI とネイティブ Web の子プロセスは [device.rs](../src/converter/device.rs) でエンジンを決める。有効な `NAROU_RS_EPUB_ENGINE`、ローカル設定、グローバル設定を順に参照する。`auto` は外部 AozoraEpub3 を優先し、見つからない場合は `lite` feature 付きビルドで組み込みエンジンを使う。`native` を選択できる端末は `epub`・`reader`・`ibooks`。`fumiloom` ではさらに `kobo` 用に kepubify、`kindle` 用に kindlegen を呼ぶ。端末ごとに一時ディレクトリを確保し、中間 EPUB と最終出力を検査してから最終出力だけを移動する。
 
 1. [manuscript.rs](../src/converter/fumiloom/manuscript.rs) で、空行が消える前にテキストの書誌を判定する。変換時に書名と著者を本文から分離し、注記を整える。
 2. [fumiloom/mod.rs](../src/converter/fumiloom/mod.rs) は出力先の一時ディレクトリに UTF-8 の原稿と参照画像を用意し、絶対パスの `PATH` エントリから見つけた CLI を起動する。書誌、書字方向、画像のルートを引数で渡す。

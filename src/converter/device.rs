@@ -14,8 +14,6 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 #[cfg(feature = "native-runtime")]
 use std::thread;
-#[cfg(feature = "native-runtime")]
-use std::time::SystemTime;
 
 #[cfg(feature = "native-runtime")]
 use encoding_rs::SHIFT_JIS;
@@ -158,7 +156,6 @@ impl Device {
 pub struct OutputManager {
     device: Device,
     aozora_epub3_path: Option<PathBuf>,
-    kindlegen_path: Option<PathBuf>,
     verbose: bool,
     no_strip: bool,
     use_dakuten_font: bool,
@@ -177,6 +174,13 @@ pub struct EpubContext {
 }
 
 #[cfg(feature = "native-runtime")]
+impl EpubContext {
+    pub fn for_text(text: &str) -> Option<Self> {
+        super::fumiloom::has_text_header(text).then(Self::default)
+    }
+}
+
+#[cfg(feature = "native-runtime")]
 fn file_contains_dakuten_chuki(path: &Path) -> bool {
     match std::fs::read_to_string(path) {
         Ok(s) => s.contains("［＃濁点］"),
@@ -190,7 +194,6 @@ impl OutputManager {
         Self {
             device,
             aozora_epub3_path: Self::find_external_tool("AozoraEpub3"),
-            kindlegen_path: Self::find_external_tool("kindlegen"),
             verbose: false,
             no_strip: false,
             use_dakuten_font: false,
@@ -210,7 +213,7 @@ impl OutputManager {
         self.with_header(Some(context))
     }
 
-    pub(super) fn with_header(mut self, context: Option<EpubContext>) -> Self {
+    pub fn with_header(mut self, context: Option<EpubContext>) -> Self {
         self.header = context;
         self
     }
@@ -245,11 +248,17 @@ impl OutputManager {
             return Some(path);
         }
 
+        if name == "kepubify" {
+            return super::fumiloom::executable_on_path(name);
+        }
         if name.eq_ignore_ascii_case("kindlegen") {
             if let Some(path) = Self::find_kindlegen_next_to_aozora() {
                 return Some(path);
             }
             if let Some(path) = Self::find_kindlegen_from_kindle_previewer() {
+                return Some(path);
+            }
+            if let Some(path) = super::fumiloom::executable_on_path(name) {
                 return Some(path);
             }
         }
@@ -509,27 +518,19 @@ impl OutputManager {
             .and_then(|stem| stem.to_str())
             .ok_or_else(|| NarouError::Conversion("Invalid input filename".into()))?;
         let output_path = output_dir.join(format!("{}{}", base_name, output_ext));
-        let actual_output_path = absolutize_path(&output_path);
-
-        if actual_output_path.exists() {
-            std::fs::remove_file(&actual_output_path).map_err(|e| {
-                NarouError::Conversion(format!(
-                    "Failed to remove existing output file {}: {}",
-                    output_path.display(),
-                    e
-                ))
-            })?;
-        }
-
         let safe_names = cfg!(windows)
             || std::env::var("NAROU_RS_AOZORA_SAFE_NAMES").as_deref() == Ok("1");
-        let invocation =
-            prepare_aozora_invocation(input_txt, output_dir, output_ext, &output_path, safe_names)?;
-        let actual_aozora_output_path = absolutize_path(&invocation.expected_output_path);
+        let invocation = prepare_aozora_invocation(
+            input_txt,
+            output_dir,
+            output_ext,
+            safe_names,
+            self.header.is_some(),
+        )?;
 
         for arg in self.build_aozora_epub3_args(
             &invocation.input_txt,
-            &invocation.output_dir,
+            invocation.output_dir.path(),
             output_ext,
             rotate_ini_path.as_deref(),
         ) {
@@ -540,7 +541,6 @@ impl OutputManager {
             cmd.stderr(Stdio::piped());
         }
 
-        let started_at = SystemTime::now();
         let mut child = cmd
             .spawn()
             .map_err(|e| NarouError::Conversion(format!("Failed to run AozoraEpub3: {}", e)))?;
@@ -602,25 +602,20 @@ impl OutputManager {
             )));
         }
 
-        if !actual_aozora_output_path.exists() {
+        let staged = &invocation.expected_output_path;
+        if !staged.symlink_metadata().is_ok_and(|m| m.is_file()) {
             return Err(NarouError::Conversion(format!(
                 "AozoraEpub3 did not create expected output: {}{}",
                 output_path.display(),
                 captured_output_summary
             )));
         }
-
-        if !aozora_output_looks_generated(&actual_aozora_output_path, started_at)? {
-            return Err(NarouError::Conversion(format!(
-                "AozoraEpub3 did not update expected output: {}{}",
-                output_path.display(),
-                captured_output_summary
-            )));
-        }
-
-        if invocation.needs_final_copy() {
-            move_aozora_output(&actual_aozora_output_path, &actual_output_path)?;
-        }
+        super::epub_check::validate_aozora(staged, invocation.header.as_ref()).map_err(|e| {
+            NarouError::Conversion(format!(
+                "AozoraEpub3: 不正な EPUB: {e}{captured_output_summary}"
+            ))
+        })?;
+        move_aozora_output(staged, &output_path)?;
 
         eprintln!("変換しました");
         Ok(output_path)
@@ -760,96 +755,99 @@ impl OutputManager {
             crate::application::novel_access::require_private_path(input_txt)?;
             crate::application::novel_access::require_private_path(output_dir)?;
         }
-        if matches!(self.device, Device::Text) {
-            return Ok(input_txt.to_path_buf());
-        }
         match self.device {
-            Device::Text => Ok(input_txt.to_path_buf()),
-            Device::Epub => self.epub_output(input_txt, output_dir, ".epub", include_illust),
-            Device::Kobo => self.epub_output(input_txt, output_dir, ".kepub.epub", include_illust),
-            Device::Ibunko => self.create_ibunko_zip(input_txt, include_illust),
-            Device::Reader => self.epub_output(input_txt, output_dir, ".epub", include_illust),
-            Device::Ibooks => self.epub_output(input_txt, output_dir, ".epub", include_illust),
-            Device::Mobi => {
-                let temp_input = output_dir.join(format!("{}_mobi_source.txt", base_name));
-                std::fs::copy(input_txt, &temp_input)?;
-                let epub_temp = match self.epub_output(&temp_input, output_dir, ".epub", include_illust) {
-                    Ok(path) => path,
-                    Err(err) => {
-                        let _ = std::fs::remove_file(&temp_input);
-                        return Err(err);
+            Device::Text => return Ok(input_txt.to_path_buf()),
+            Device::Ibunko => return self.create_ibunko_zip(input_txt, include_illust),
+            _ => {}
+        }
+
+        let engine =
+            epub_engine_preference().resolve(self.device, self.aozora_epub3_path.is_some());
+        let extension = self.device.ebook_file_ext();
+        let Some(tool) = engine.device_tool(self.device) else {
+            return self.epub_output(engine, input_txt, output_dir, extension, include_illust);
+        };
+        let executable = Self::find_external_tool(tool).ok_or_else(|| {
+            NarouError::Conversion(format!(
+                "{tool} not found: {tool} を PATH に追加してください"
+            ))
+        })?;
+
+        let work = tempfile::Builder::new()
+            .prefix(".device-")
+            .tempdir_in(output_dir)?;
+        let epub = self.epub_output(engine, input_txt, work.path(), ".epub", include_illust)?;
+        let input = work.path().join("input.epub");
+        if epub != input {
+            std::fs::rename(epub, &input)?;
+        }
+        let filename = format!("output{extension}");
+        let staged = work.path().join(&filename);
+        let mut cmd = Command::new(executable);
+        cmd.current_dir(work.path()).stdin(Stdio::null());
+        configure_hidden_console_command(&mut cmd);
+        if self.device == Device::Mobi {
+            cmd.args(["input.epub", "-o", &filename]);
+        } else {
+            cmd.args(["-o", &filename, "input.epub"]);
+        }
+        if self.verbose {
+            cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        }
+        let result = cmd
+            .output()
+            .map_err(|e| NarouError::Conversion(format!("{tool}: {e}")))?;
+        let warning = self.device == Device::Mobi && result.status.code() == Some(1);
+        if !result.status.success() && !warning {
+            let messages = format!(
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return Err(NarouError::Conversion(format!(
+                "{tool} ({}): {}",
+                result.status,
+                messages.trim().chars().take(4096).collect::<String>()
+            )));
+        }
+        if !staged
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+        {
+            return Err(NarouError::Conversion(format!(
+                "{tool}: {filename} が生成されませんでした"
+            )));
+        }
+
+        if self.device == Device::Kobo {
+            super::epub_check::validate_kepub(&staged)
+                .map_err(|e| NarouError::Conversion(format!("kepubify: 不正な KEPUB: {e}")))?;
+        } else {
+            let data = std::fs::read(&staged)?;
+            validate_mobi(&data)?;
+            if !self.no_strip {
+                match strip_mobi_sources(&data) {
+                    Ok(stripped) => {
+                        validate_mobi(&stripped)?;
+                        std::fs::write(&staged, stripped)?;
                     }
-                };
-                let _ = std::fs::remove_file(&temp_input);
-
-                let kindlegen_path = self
-                    .kindlegen_path
-                    .as_ref()
-                    .ok_or_else(|| NarouError::Conversion("kindlegen not found".into()))?;
-                let mobi_output =
-                    output_dir.join(format!("{}{}", base_name, self.device.extension()));
-
-                let mut cmd2 = Command::new(kindlegen_path);
-                cmd2.current_dir(output_dir);
-                cmd2.arg(&epub_temp);
-                cmd2.arg("-o").arg(
-                    mobi_output
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .ok_or_else(|| NarouError::Conversion("Invalid output filename".into()))?,
-                );
-                configure_hidden_console_command(&mut cmd2);
-                if !self.verbose {
-                    cmd2.stdout(Stdio::null());
-                    cmd2.stderr(Stdio::null());
+                    Err(err) => eprintln!("{err}"),
                 }
-
-                let status2 = cmd2.status().map_err(|e| {
-                    NarouError::Conversion(format!("Failed to run kindlegen: {}", e))
-                })?;
-
-                let _ = std::fs::remove_file(&epub_temp);
-
-                if let Some(code) = status2.code() {
-                    if code == 2 {
-                        return Err(NarouError::Conversion(format!(
-                            "kindlegen exited with status: {}",
-                            status2
-                        )));
-                    }
-                } else {
-                    return Err(NarouError::Conversion(format!(
-                        "kindlegen exited with status: {}",
-                        status2
-                    )));
-                }
-
-                if !mobi_output.exists() {
-                    return Err(NarouError::Conversion(format!(
-                        "kindlegen did not create expected output: {}",
-                        mobi_output.display()
-                    )));
-                }
-
-                if !self.no_strip
-                    && let Err(err) = strip_mobi_file(&mobi_output)
-                {
-                    eprintln!("{}", err);
-                }
-
-                Ok(mobi_output)
             }
         }
+        let output = output_dir.join(format!("{base_name}{extension}"));
+        std::fs::rename(staged, &output)?;
+        Ok(output)
     }
 
     fn epub_output(
         &self,
+        preference: EpubEngine,
         input_txt: &Path,
         output_dir: &Path,
         output_ext: &str,
         include_illust: bool,
     ) -> Result<PathBuf> {
-        let preference = epub_engine_preference().resolve(self.device, self.aozora_epub3_path.is_some());
         if preference == EpubEngine::FumiLoom {
             return super::fumiloom::convert(input_txt, output_dir, self.header.as_ref(), include_illust, self.yokogaki);
         }
@@ -931,22 +929,25 @@ impl OutputManager {
     pub fn available_devices() -> Vec<(String, bool)> {
         let preference = epub_engine_preference();
         let has_aozora = Self::find_external_tool("AozoraEpub3").is_some();
-        let has_epub_engine = match preference {
-            EpubEngine::Lite => cfg!(feature = "lite"),
-            EpubEngine::Auto | EpubEngine::External => has_aozora,
-            EpubEngine::Native | EpubEngine::FumiLoom => has_aozora || cfg!(feature = "lite"),
+        let available = |device| {
+            let engine = preference.resolve(device, has_aozora);
+            let installed = match engine {
+                EpubEngine::Lite => cfg!(feature = "lite"),
+                EpubEngine::Auto | EpubEngine::External => has_aozora,
+                EpubEngine::Native => true,
+                EpubEngine::FumiLoom => super::fumiloom::executable_on_path("fumiloom").is_some(),
+            };
+            installed
+                && engine
+                    .device_tool(device)
+                    .is_none_or(|tool| Self::find_external_tool(tool).is_some())
         };
-        let has_standard_epub = match preference {
-            EpubEngine::Native => true,
-            EpubEngine::FumiLoom => super::fumiloom::executable().is_some(),
-            _ => has_epub_engine,
-        };
-        let has_kindlegen = has_epub_engine && Self::find_external_tool("kindlegen").is_some();
+        let has_standard_epub = available(Device::Epub);
         vec![
             ("text".to_string(), true),
             ("epub".to_string(), has_standard_epub),
-            ("mobi".to_string(), has_kindlegen),
-            ("kobo".to_string(), has_epub_engine),
+            ("mobi".to_string(), available(Device::Mobi)),
+            ("kobo".to_string(), available(Device::Kobo)),
             ("ibunko".to_string(), true),
             ("reader".to_string(), has_standard_epub),
             ("ibooks".to_string(), has_standard_epub),
@@ -1140,10 +1141,18 @@ enum EpubEngine {
 impl EpubEngine {
     fn resolve(self, device: Device, has_external: bool) -> Self {
         match self {
-            Self::Native | Self::FumiLoom if matches!(device, Device::Epub | Device::Reader | Device::Ibooks) => self,
-            Self::Auto | Self::Native | Self::FumiLoom if has_external || !cfg!(feature = "lite") => Self::External,
-            Self::Auto | Self::Native | Self::FumiLoom => Self::Lite,
+            Self::Native if matches!(device, Device::Epub | Device::Reader | Device::Ibooks) => self,
+            Self::Auto | Self::Native if has_external || !cfg!(feature = "lite") => Self::External,
+            Self::Auto | Self::Native => Self::Lite,
             explicit => explicit,
+        }
+    }
+
+    fn device_tool(self, device: Device) -> Option<&'static str> {
+        match device {
+            Device::Mobi => Some("kindlegen"),
+            Device::Kobo if self == Self::FumiLoom => Some("kepubify"),
+            _ => None,
         }
     }
 }
@@ -1177,10 +1186,37 @@ fn parse_epub_engine(value: &str) -> Option<EpubEngine> {
 }
 
 #[cfg(feature = "native-runtime")]
-fn strip_mobi_file(path: &Path) -> std::result::Result<(), StripError> {
-    let data = std::fs::read(path).map_err(|e| StripError(e.to_string()))?;
-    let stripped = strip_mobi_sources(&data)?;
-    std::fs::write(path, stripped).map_err(|e| StripError(e.to_string()))?;
+fn validate_mobi(data: &[u8]) -> Result<()> {
+    let invalid = || NarouError::Conversion("kindlegen: 不正な MOBI".into());
+    if data.get(60..68) != Some(b"BOOKMOBI") {
+        return Err(invalid());
+    }
+    let count = read_be_u16(data, 76).map_err(|_| invalid())? as usize;
+    if count < 2 {
+        return Err(invalid());
+    }
+    let offset = |i: usize| {
+        read_be_u32(data, 78 + i * 8)
+            .map(|n| n as usize)
+            .map_err(|_| invalid())
+    };
+    let mut minimum = 78 + count * 8;
+    for i in 0..count {
+        let start = offset(i)?;
+        if start < minimum || start >= data.len() {
+            return Err(invalid());
+        }
+        minimum = start + 1;
+    }
+    let header = &data[offset(0)?..offset(1)?];
+    if header.get(16..20) != Some(b"MOBI") {
+        return Err(invalid());
+    }
+    let length = read_be_u32(header, 20).map_err(|_| invalid())? as usize;
+    let records = read_be_u16(header, 8).map_err(|_| invalid())? as usize;
+    if length < 8 || length > header.len() - 16 || records == 0 || records >= count {
+        return Err(invalid());
+    }
     Ok(())
 }
 
@@ -1351,46 +1387,11 @@ fn slice_from(data: &[u8], start: usize) -> std::result::Result<&[u8], StripErro
 
 #[cfg(feature = "native-runtime")]
 struct AozoraInvocation {
-    _temp_dir: Option<tempfile::TempDir>,
+    _input: Option<tempfile::TempPath>,
+    output_dir: tempfile::TempDir,
     input_txt: PathBuf,
-    output_dir: PathBuf,
     expected_output_path: PathBuf,
-    final_output_path: PathBuf,
-}
-
-#[cfg(feature = "native-runtime")]
-impl AozoraInvocation {
-    fn direct(input_txt: &Path, output_dir: &Path, final_output_path: &Path) -> Self {
-        Self {
-            _temp_dir: None,
-            input_txt: input_txt.to_path_buf(),
-            output_dir: output_dir.to_path_buf(),
-            expected_output_path: final_output_path.to_path_buf(),
-            final_output_path: final_output_path.to_path_buf(),
-        }
-    }
-
-    fn temporary(input_txt: &Path, output_ext: &str, final_output_path: &Path) -> Result<Self> {
-        let temp_dir = tempfile::Builder::new()
-            .prefix("narou-rs-aozora-")
-            .tempdir()?;
-        let temp_root = temp_dir.path().to_path_buf();
-        let temp_input = temp_root.join("input.txt");
-        std::fs::copy(input_txt, &temp_input)?;
-        copy_aozora_companion_files(input_txt, &temp_root)?;
-
-        Ok(Self {
-            _temp_dir: Some(temp_dir),
-            input_txt: temp_input,
-            output_dir: temp_root.clone(),
-            expected_output_path: temp_root.join(format!("input{}", output_ext)),
-            final_output_path: final_output_path.to_path_buf(),
-        })
-    }
-
-    fn needs_final_copy(&self) -> bool {
-        self.expected_output_path != self.final_output_path
-    }
+    header: Option<EpubContext>,
 }
 
 #[cfg(feature = "native-runtime")]
@@ -1398,18 +1399,79 @@ fn prepare_aozora_invocation(
     input_txt: &Path,
     output_dir: &Path,
     output_ext: &str,
-    final_output_path: &Path,
     safe_names: bool,
+    has_header: bool,
 ) -> Result<AozoraInvocation> {
-    if safe_names && should_use_aozora_temp_workspace(input_txt, output_dir) {
-        AozoraInvocation::temporary(input_txt, output_ext, final_output_path)
+    let relocate = safe_names && should_use_aozora_temp_workspace(input_txt, output_dir);
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("narou-rs-aozora-");
+    let output_dir = if relocate {
+        builder.tempdir()?
     } else {
-        Ok(AozoraInvocation::direct(
-            input_txt,
-            output_dir,
-            final_output_path,
-        ))
-    }
+        builder.tempdir_in(output_dir)?
+    };
+    let text = std::fs::read_to_string(input_txt)?;
+    let text = text.trim_start_matches('\u{feff}');
+    let mut lines = text.splitn(3, '\n');
+    let (header, body) = if has_header {
+        let title = lines.next().unwrap_or_default();
+        let author = lines.next().unwrap_or_default();
+        (
+            Some(EpubContext {
+                title: title.trim().to_owned(),
+                author: author.trim().to_owned(),
+            }),
+            lines.next().unwrap_or_default(),
+        )
+    } else {
+        (None, text)
+    };
+    // Java interprets consecutive opening lines as title, subtitle and author.
+    let first = body.lines().next().unwrap_or_default().trim();
+    let separated = has_header
+        && (first.is_empty() || first == "［＃改ページ］" || first.starts_with("［＃挿絵（cover."));
+    let mut temporary = None;
+    let input_txt = if !relocate && separated {
+        input_txt.to_owned()
+    } else {
+        let path = if relocate {
+            copy_aozora_companion_files(input_txt, output_dir.path())?;
+            output_dir.path().join("input.txt")
+        } else {
+            let temp = tempfile::Builder::new()
+                .prefix("narou-")
+                .suffix(".txt")
+                .tempfile_in(input_txt.parent().unwrap_or(output_dir.path()))?
+                .into_temp_path();
+            let path = temp.to_path_buf();
+            temporary = Some(temp);
+            path
+        };
+        if separated {
+            std::fs::copy(input_txt, &path)?;
+        } else {
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            if has_header {
+                file.write_all(&text.as_bytes()[..text.len() - body.len()])?;
+            } else {
+                let title = input_txt.file_stem().unwrap_or_default().to_string_lossy();
+                writeln!(file, "{title}")?;
+            }
+            writeln!(file, "［＃改ページ］")?;
+            file.write_all(body.as_bytes())?;
+            file.flush()?;
+        }
+        path
+    };
+    let stem = input_txt.file_stem().unwrap_or_default().to_string_lossy();
+    let expected_output_path = output_dir.path().join(format!("{stem}{output_ext}"));
+    Ok(AozoraInvocation {
+        _input: temporary,
+        input_txt,
+        output_dir,
+        expected_output_path,
+        header,
+    })
 }
 
 #[cfg(feature = "native-runtime")]
@@ -1503,17 +1565,15 @@ fn copy_dir_contents_if_exists(src: &Path, dst: &Path) -> Result<()> {
 
 #[cfg(feature = "native-runtime")]
 fn move_aozora_output(src: &Path, dst: &Path) -> Result<()> {
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
     match std::fs::rename(src, dst) {
         Ok(()) => Ok(()),
-        Err(_) => {
-            std::fs::copy(src, dst)?;
-            std::fs::remove_file(src)?;
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            let temp = tempfile::NamedTempFile::new_in(dst.parent().unwrap_or(Path::new(".")))?;
+            std::fs::copy(src, temp.path())?;
+            temp.persist(dst).map_err(|e| e.error)?;
             Ok(())
         }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -1551,16 +1611,6 @@ fn resolved_path_for_aozora(path: &Path) -> PathBuf {
     std::fs::canonicalize(path)
         .map(|resolved| normalize_windows_verbatim_path(&resolved))
         .unwrap_or_else(|_| absolutize_path(path))
-}
-
-#[cfg(feature = "native-runtime")]
-fn aozora_output_looks_generated(output_path: &Path, started_at: SystemTime) -> Result<bool> {
-    let metadata = std::fs::metadata(output_path)?;
-    let modified_is_newer = metadata
-        .modified()
-        .map(|modified| modified > started_at)
-        .unwrap_or(false);
-    Ok(modified_is_newer || metadata.len() > 0)
 }
 
 #[cfg(feature = "native-runtime")]
@@ -1725,24 +1775,33 @@ mod tests {
     }
 
     #[test]
-    fn fumiloom_is_explicit_and_limited_to_standard_epub() {
+    fn fumiloom_stays_selected_for_device_conversion() {
         use super::EpubEngine::{Auto, FumiLoom};
         assert_eq!(super::parse_epub_engine(" FumiLoom "), Some(FumiLoom));
         for external in [false, true] {
-            for device in [Device::Epub, Device::Reader, Device::Ibooks] {
+            for device in [
+                Device::Epub,
+                Device::Reader,
+                Device::Ibooks,
+                Device::Kobo,
+                Device::Mobi,
+            ] {
                 assert_eq!(FumiLoom.resolve(device, external), FumiLoom);
             }
-            for device in [Device::Kobo, Device::Mobi] {
-                assert_eq!(FumiLoom.resolve(device, external), Auto.resolve(device, external));
-            }
+            assert_eq!(
+                Auto.resolve(Device::Kobo, external)
+                    .device_tool(Device::Kobo),
+                None
+            );
         }
+        assert_eq!(FumiLoom.device_tool(Device::Kobo), Some("kepubify"));
+        assert_eq!(FumiLoom.device_tool(Device::Mobi), Some("kindlegen"));
     }
 
     fn test_output_manager(device: Device) -> OutputManager {
         OutputManager {
             device,
             aozora_epub3_path: None,
-            kindlegen_path: None,
             verbose: false,
             no_strip: false,
             use_dakuten_font: false,
@@ -1852,31 +1911,28 @@ mod tests {
         fs::create_dir_all(&illust_dir).unwrap();
         fs::write(illust_dir.join("1-0.jpg"), b"illust").unwrap();
 
-        let final_output = dir.join("title〜.epub");
-        let invocation = prepare_aozora_invocation(&input, &dir, ".epub", &final_output, true).unwrap();
+        let invocation = prepare_aozora_invocation(&input, &dir, ".epub", true, true).unwrap();
 
-        let direct = prepare_aozora_invocation(&input, &dir, ".epub", &final_output, false).unwrap();
+        let direct = prepare_aozora_invocation(&input, &dir, ".epub", false, true).unwrap();
         assert_eq!(direct.input_txt, input);
-        assert!(!direct.needs_final_copy());
+        assert_ne!(direct.expected_output_path, dir.join("title〜.epub"));
         assert_ne!(invocation.input_txt, input);
         assert_eq!(
             invocation.expected_output_path.file_name().unwrap().to_str().unwrap(),
             "input.epub"
         );
         assert!(invocation.input_txt.exists());
-        assert!(invocation.output_dir.join("cover.jpg").exists());
-        assert!(invocation.output_dir.join("挿絵").join("1-0.jpg").exists());
-        assert!(invocation.needs_final_copy());
+        assert!(invocation.output_dir.path().join("cover.jpg").exists());
+        assert!(invocation.output_dir.path().join("挿絵").join("1-0.jpg").exists());
     }
 
     #[test]
     fn aozora_temp_workspace_is_used_for_windows_31j_unencodable_paths() {
         let dir = create_test_dir("aozora-temp-cp932");
         let input = dir.join("title♠.txt");
-        fs::write(&input, "title\nauthor\nbody").unwrap();
+        fs::write(&input, "title\nauthor\n\nbody").unwrap();
 
-        let final_output = dir.join("title♠.epub");
-        let invocation = prepare_aozora_invocation(&input, &dir, ".epub", &final_output, true).unwrap();
+        let invocation = prepare_aozora_invocation(&input, &dir, ".epub", true, true).unwrap();
 
         if cfg!(windows) {
             assert_ne!(invocation.input_txt, input);
@@ -1889,12 +1945,133 @@ mod tests {
                     .unwrap(),
                 "input.epub"
             );
-            assert!(invocation.needs_final_copy());
         } else {
             assert_eq!(invocation.input_txt, input);
-            assert_eq!(invocation.expected_output_path, final_output);
-            assert!(!invocation.needs_final_copy());
+            assert_ne!(invocation.expected_output_path, dir.join("title♠.epub"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_epub_publishes_only_valid_books_and_keeps_the_saved_text() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let tool = root.join("AozoraEpub3");
+        fs::write(
+            &tool,
+            r#"#!/bin/sh
+while [ "$#" -gt 1 ]; do
+    case "$1" in
+        -dst) dst=$2; shift ;;
+        -ext) ext=$2; shift ;;
+    esac
+    shift
+done
+cp "$1" received.txt
+cp fixture "$dst/$(basename "$1" .txt)${ext:-.epub}"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut manager = test_output_manager(Device::Epub)
+            .with_verbose(true)
+            .with_header(Some(Default::default()));
+        manager.aozora_epub3_path = Some(tool);
+        let input = root.join("book.txt");
+        let source = "　星の便り\n　記録係\n［＃中見出し］港［＃中見出し終わり］\n｜港《みなと》に船が着いた。";
+        fs::write(&input, source).unwrap();
+        let fixture = root.join("fixture");
+        let output = root.join("book.epub");
+        fs::write(&output, "previous").unwrap();
+        for fault in [
+            "zip",
+            "opf",
+            "body",
+            "title",
+            "author",
+            "placeholder",
+            "title-page",
+            "",
+        ] {
+            let mut zip = ZipWriter::new(fs::File::create(&fixture).unwrap());
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let mut add = |name: &str, text: &str| {
+                zip.start_file(name, stored).unwrap();
+                zip.write_all(text.as_bytes()).unwrap();
+            };
+            add("mimetype", "application/epub+zip");
+            add(
+                "META-INF/container.xml",
+                r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+            );
+            if fault != "opf" {
+                let title = if fault == "title" {
+                    "book"
+                } else {
+                    "星の便り"
+                };
+                let author = if fault == "author" { "" } else { "記録係" };
+                add(
+                    "book.opf",
+                    &format!(
+                        r#"<package><metadata><title>{title}</title><creator>{author}</creator></metadata>
+                    <manifest><item id="toc" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+                    <item id="body" href="title.xhtml" media-type="application/xhtml+xml"/></manifest>
+                    <spine><itemref idref="body"/></spine></package>"#
+                    ),
+                );
+            }
+            add("nav.xhtml", "<html><body><nav/></body></html>");
+            if fault != "body" {
+                let title = match fault {
+                    "placeholder" => "${TITLE}",
+                    "title-page" => "book",
+                    _ => "星の便り",
+                };
+                add(
+                    "title.xhtml",
+                    &format!(
+                        "<?xml version=\"1.0\"?>\n<!DOCTYPE html>\n<html><body>{title} 記録係</body></html>"
+                    ),
+                );
+            }
+            zip.finish().unwrap();
+            if fault == "zip" {
+                fs::write(&fixture, b"damaged").unwrap();
+            }
+            let result = manager.run_aozora_epub3(&input, root, ".epub");
+            if fault.is_empty() {
+                assert_eq!(result.unwrap(), output);
+                assert_eq!(fs::read(&output).unwrap(), fs::read(&fixture).unwrap());
+            } else {
+                assert!(result.is_err(), "{fault}");
+                assert_eq!(fs::read(&output).unwrap(), b"previous");
+            }
+            assert_eq!(fs::read_to_string(&input).unwrap(), source);
+        }
+        let received = root.join("received.txt");
+        assert_eq!(
+            fs::read_to_string(&received).unwrap(),
+            source.replacen("記録係\n", "記録係\n［＃改ページ］\n", 1)
+        );
+        manager.device = Device::Kobo;
+        let path = manager
+            .run_aozora_epub3(&input, root, ".kepub.epub")
+            .unwrap();
+        assert_eq!(path, root.join("book.kepub.epub"));
+        assert_eq!(fs::read(path).unwrap(), fs::read(&fixture).unwrap());
+
+        manager.header = None;
+        let body = "最初の一行。\n次の一行。";
+        fs::write(&input, body).unwrap();
+        manager
+            .run_aozora_epub3(&input, root, ".kepub.epub")
+            .unwrap();
+        assert!(fs::read_to_string(received).unwrap().ends_with(body));
     }
 
     #[test]

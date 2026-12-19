@@ -1020,7 +1020,7 @@ impl NovelConverter {
             .with_no_strip(no_strip)
             .with_use_dakuten_font(self.use_dakuten_font)
             .with_yokogaki(self.settings.enable_yokogaki)
-            .with_header(fumiloom::has_text_header(text).then(device::EpubContext::default))
+            .with_header(device::EpubContext::for_text(text))
             .convert_file(
                 &txt_path,
                 &self.settings.archive_path,

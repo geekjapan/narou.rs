@@ -391,7 +391,7 @@ fn select_summaries_for_setting(name: &str, info: &VarInfo) -> Option<Vec<String
             "外部 AozoraEpub3".to_string(),
             "ネイティブ (epub / reader / ibooks)".to_string(),
             #[cfg(feature = "native-runtime")]
-            "FumiLoom (epub / reader / ibooks)".to_string(),
+            "FumiLoom (epub / reader / ibooks / kobo / kindle)".to_string(),
         ],
         "convert.rotate-image" => vec![
             "自動 (AozoraEpub3.ini の RotateImage に従う)".to_string(),

@@ -6,6 +6,12 @@ on:
       - '.github/workflows/fumiloom.yml'
       - 'scripts/test-fumiloom-browser.py'
       - 'tests/fumiloom.rs'
+      - 'tests/fumiloom_devices.rs'
+      - 'tests/mail_e2e.rs'
+      - 'src/mail.rs'
+      - 'src/commands/mail.rs'
+      - 'src/commands/download.rs'
+      - 'src/commands/update.rs'
       - 'tests/fixtures/fumiloom/**'
       - 'src/converter/**'
       - 'src/commands/convert.rs'
@@ -51,7 +57,7 @@ jobs:
           ./fumiloom-cli/fumiloom version
           echo "$RUNNER_TEMP/fumiloom-cli" >> "$GITHUB_PATH"
       - name: Test the real CLI and failure handling
-        run: cargo test --locked --test fumiloom -- --include-ignored
+        run: cargo test --locked --test fumiloom --test fumiloom_devices --test mail_e2e -- --include-ignored
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
