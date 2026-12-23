@@ -51,7 +51,17 @@ headers:
   Referer: \k<top_url>/
 confirm_over18: no
 append_title_to_folder_name: yes
-version: 2.0
+version: 2.2
+
+# 既存の小説だけ、本文の挿絵タグを新しい規則で再処理する。
+body_repair:
+  revision: 1
+  url_match: '^https://www\.pixiv\.net/(?:ajax/novel/(?:series/)?\d+|novel/(?:show\.php\?id=|series/)\d+)(?:[?&#].*)?$'
+
+# API URL が表示リンクになっている漫画シリーズも一度だけ更新キューに載せる。
+display_url_repair:
+  revision: 2
+  url_match: '^https://www\.pixiv\.net/ajax/series/\d+(?:[?&#].*)?$'
 
 # ------------------------------------------------------------
 # 作品属性 (未一致は小説)。a は単体イラスト・漫画、c は漫画シリーズ。
@@ -101,7 +111,8 @@ preprocess: |-
   end
   if body.mangaSeries
     for series in body.mangaSeries
-      emit "author_novel::https://www.pixiv.net/ajax/series/${series.id}"
+      let owner = series.userId || url.gsub(/^.*\/ajax\/user\/(\d+)\/profile\/all.*$/, "$1")
+      emit "author_novel::https://www.pixiv.net/user/${owner}/series/${series.id}"
       emit "author_comic_series::${series.id}"
     end
   end
@@ -132,6 +143,10 @@ preprocess: |-
       emit "login_partial::1"
     end
     emit "ncode::c${series.id}"
+    let owner = series.userId
+    if owner
+      emit "display_url::https://www.pixiv.net/user/${owner}/series/${series.id}"
+    end
     emit "title::${series.title}"
     emit "story::${series.description.replace("\n", "<br>")}"
     emit "novel_type::連載中"
@@ -168,10 +183,12 @@ preprocess: |-
           # sl 4 以上 (R-15 相当) は非ログインでは urls がすべて null になり、
           # 画像を一切取得できないのでログインが必要とみなす。
           let sl_sensitive = work.body.sl != null && work.body.sl != "" && work.body.sl != 0 && work.body.sl != 1 && work.body.sl != 2
-          let needs_cookie = work.body.restrict == 2 || (work.body.illustType == 2 && work.body.xRestrict != null && work.body.xRestrict != 0) || sl_sensitive
-          if work.body.title && (work.body.urls.original || work.body.illustType == 2) && (has_cookie || !needs_cookie)
+          # sl だけならログイン後の original で判定できる。変更のない各話の
+          # /pages を目次のたびに取得しない。限定公開・うごイラの確認は残す。
+          let verify_pages = work.body.restrict == 2 || (work.body.illustType == 2 && (sl_sensitive || (work.body.xRestrict != null && work.body.xRestrict != 0)))
+          if work.body.title && (work.body.urls.original || work.body.illustType == 2) && (has_cookie || !(verify_pages || sl_sensitive))
             let readable = 1
-            if needs_cookie
+            if verify_pages
               let pages = fetch_json_required("https://www.pixiv.net/ajax/illust/${entry.workId}/pages", [404])
               if pages == null
                 let readable = 0
@@ -226,6 +243,11 @@ preprocess: |-
         end
       end
       if readable
+        # Use verified member metadata only when it also names this series.
+        if !owner && work.body.userId && "${work.body.seriesNavData.seriesId}" == "${series.id}"
+          let owner = work.body.userId
+          emit "display_url::https://www.pixiv.net/user/${owner}/series/${series.id}"
+        end
         emit "author::${work.body.userName}"
         emit "Episode;${entry.order};https://www.pixiv.net/ajax/illust/${entry.workId};${work.body.uploadDate};${work.body.title}"
         # 各話のタグを統合する (小説シリーズの entry.tags と同じ扱い)。
@@ -269,26 +291,27 @@ preprocess: |-
       if art_text == "" && (art_pages == null || art_pages.error || !body.urls.original)
         emit "login_required::1"
       end
+      # 小説と同じくシリーズの 1 話を直接指定したときも単体で登録できる。
+      emit "ncode::a${body.id}"
+      emit "display_url::https://www.pixiv.net/artworks/${body.id}"
+      emit "title::${body.title}"
+      emit "author::${body.userName}"
       if body.seriesNavData
-        # シリーズの 1 話。作品情報はシリーズの目次ページが持つので前書きだけ出す。
         emit "introduction::"
         emit body.description.replace("\n", "<br>")
         emit "::introduction_end"
       else
-        emit "ncode::a${body.id}"
-        emit "title::${body.title}"
-        emit "author::${body.userName}"
         emit "story::${body.description.replace("\n", "<br>")}"
-        emit "novel_type::短編"
-        emit "general_all_no::1"
-        emit "general_firstup::${body.createDate}"
-        emit "general_lastup::${body.uploadDate}"
-        emit "novelupdated_at::${body.uploadDate}"
-        emit "length::0"
-        if body.tags && body.tags.tags && body.tags.tags.is_array
-          for tag in body.tags.tags
-            emit "tag::${tag.tag}"
-          end
+      end
+      emit "novel_type::短編"
+      emit "general_all_no::1"
+      emit "general_firstup::${body.createDate}"
+      emit "general_lastup::${body.uploadDate}"
+      emit "novelupdated_at::${body.uploadDate}"
+      emit "length::0"
+      if body.tags && body.tags.tags && body.tags.tags.is_array
+        for tag in body.tags.tags
+          emit "tag::${tag.tag}"
         end
       end
       emit "body::"
@@ -343,6 +366,7 @@ preprocess: |-
         if body.total
           # 小説シリーズの詳細ページ
           emit "ncode::s${body.id}"
+          emit "display_url::https://www.pixiv.net/novel/series/${body.id}"
           emit "title::${body.title}"
           emit "author::${body.userName}"
           emit "story::${body.caption.replace("\n", "<br>")}"
@@ -367,6 +391,7 @@ preprocess: |-
             # 小説ページ (単体作品、またはシリーズの各話)。レコードの同一性は話その
             # ものなので、シリーズの一部でも話の ID を使う。
             emit "ncode::n${body.id}"
+            emit "display_url::https://www.pixiv.net/novel/show.php?id=${body.id}"
             emit "title::${body.title}"
             emit "author::${body.userName}"
             # キャプションは話の前書き。単体作品ではあらすじそのものなので story に
@@ -401,16 +426,15 @@ preprocess: |-
             let text = text.gsub(/\[chapter:([^\]]*)\]/, "$1")
             let text = text.gsub(/\[jump:(\d+)\]/, "（$1ページ目へ）")
 
-            # 挿絵。`[pixivimage:ID-N]` は ID から画像 URL を引く追加 API が要るので
-            # request キューに載せ、次の実行で結果が入る。解決できなかった参照は
-            # 目印だけ残して読書面から消す (取得失敗で本文全体を落とさない)。
-            # 話数付き (`-N`) と話数なし (1 枚目) の 2 形態がある。
-            let text = text.gsub(/\[pixivimage:(\d+)-(\d+)\]/) { |m| fetch_json("https://www.pixiv.net/ajax/illust/${m[1]}/pages").body[m[2] - 1].urls.original || "<!--pixivimage:${m[1]}-${m[2]}-->" }
-            let text = text.gsub(/\[pixivimage:(\d+)\]/) { |m| fetch_json("https://www.pixiv.net/ajax/illust/${m[1]}/pages").body.first.urls.original || "<!--pixivimage:${m[1]}-->" }
-            # `[uploadedimage:ID]` は同じ応答に URL があるので追加取得は不要。
-            let text = text.gsub(/\[uploadedimage:(\d+)\]/) { |m| body.textEmbeddedImages[m[1]].urls.original || "<!--uploadedimage:${m[1]}-->" }
-            # 解決済みの画像 URL を挿絵タグへ (narou が illust_grep_pattern で拾う)。
-            let text = text.gsub(/https:\/\/i\.pximg\.net\/[^\s<>"]+/, "<img src=\"$0\">")
+            # 従来どおり、本文に単独で置かれた画像 URL も挿絵にする。
+            # タグの展開より先に行い、href/src 属性や展開後の URL には触れない。
+            let text = text.gsub(/(^|[\s>])(https:\/\/i\.pximg\.net\/[^\s<>"\x00-\x20]+)/, "$1<img src=\"$2\">")
+
+            # タグ単位で URL を検証して、その場で img にする。URL を本文に裸で
+            # 戻すと、次の文字や別の画像 URL が同じ src に取り込まれる。
+            # pixivimage は追加取得、uploadedimage は同じ応答の画像情報を利用。
+            let text = text.gsub(/\[pixivimage:(\d+)(?:-(\d+))?\]/) { |m| ([fetch_json("https://www.pixiv.net/ajax/illust/${m[1]}/pages").body[(m[2] || 1) - 1].urls.original].map { |image| image && image.gsub(/^https:\/\/i\.pximg\.net\/[^\s<>"\x00-\x20]+$/, "") == "" && "<img src=\"${image}\">" }.first || "<!--${m[0].replace("[", "").replace("]", "")}-->") }
+            let text = text.gsub(/\[uploadedimage:(\d+)\]/) { |m| ([body.textEmbeddedImages[m[1]].urls.original].map { |image| image && image.gsub(/^https:\/\/i\.pximg\.net\/[^\s<>"\x00-\x20]+$/, "") == "" && "<img src=\"${image}\">" }.first || "<!--uploadedimage:${m[1]}-->") }
 
             let text = text.replace("[newpage]", "［＃改ページ］")
             let text = text.replace("\n", "<br>")
@@ -489,6 +513,8 @@ novel_info_url: \\k<toc_url>
 # ncode (n = 小説, s = シリーズ)。URL の数値だけでは作品種別をまたいで
 # 衝突するため、ページが持つ種別付きの ID を採用する。
 ncode: ^ncode::(?<ncode>[^\n]+)$
+# 表示用 URL の未記録や旧版の Ajax リンクも次の取得で修復する。
+display_url: ^display_url::(?<display_url>https://www\.pixiv\.net/(?:user/\d+/series/|artworks/|novel/series/|novel/show\.php\?id=)\d+)$
 
 # タイトル
 t: ^title::(?<title>[^\n]+)$

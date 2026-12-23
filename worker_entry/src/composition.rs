@@ -234,10 +234,12 @@ async fn build_object_stores(
         None => (d1.clone(), d1.clone()),
     };
     let stage_store = s3.clone();
+    let mut reader_content = None;
     let primary: (Arc<dyn ObjectStore>, Arc<dyn AssetStore>) = match (content_backend, s3) {
         (crate::content_store::ContentBackend::D1, _) => (d1.clone(), d1),
         (_, Some(store)) => {
             let content = Arc::new(crate::content_store::ContentStore::new(db.clone(), store.clone(), store));
+            if reader { reader_content = Some(content.clone()); }
             (content.clone(), content)
         }
         _ => return Err(worker::Error::RustError("content S3 storage is unavailable".into())),
@@ -248,7 +250,11 @@ async fn build_object_stores(
     }
     let split = Arc::new(split);
     let lease_store = Arc::new(D1ObjectStore::new(db.primary_view()));
-    let refs=Arc::new(crate::content_store::TransferReferenceStore::new(db.primary_view(),split.clone(),split,lease_store.clone(),stage_store.clone().map(|store|store as Arc<dyn AssetStore>)));
+    let refs = crate::content_store::TransferReferenceStore::new(
+        db.primary_view(), split.clone(), split, lease_store.clone(),
+        stage_store.clone().map(|store| store as Arc<dyn AssetStore>),
+    );
+    let refs = Arc::new(if reader { refs.with_reader_d1_metadata() } else { refs });
     let (objects, assets): (Arc<dyn ObjectStore>, Arc<dyn AssetStore>) = if reader {
         // 配信は source を書き換えない。private staging (S3) だけを書ける。
         let staging = stage_store
@@ -260,7 +266,11 @@ async fn build_object_stores(
             controls: crate::reader_control::remote_access(env).await?,
             checks: lease_store,
         };
-        let guarded = ReaderStores::new(refs.clone(), refs, staging, Some(fence));
+        let batch = reader_content.map(|content| {
+            Arc::new(crate::content_store::ReaderSections { refs: refs.clone(), content })
+                as Arc<dyn reader_storage::ReaderBatch>
+        });
+        let guarded = ReaderStores::new(refs.clone(), refs, staging, Some(fence), batch);
         (guarded.objects(), guarded.assets())
     } else {
         (refs.clone(), refs)
@@ -822,7 +832,6 @@ impl WorkerRuntime {
 
     /// Enqueue one plan through the ledger and Queue binding as one operation.
     /// Pending/retryable rows are sent; a live running row is not duplicated.
-
     pub async fn enqueue_plan_with_origin(&self, plan: JobPlan, origin: &narou_rs::application::novel_access::AccessOrigin) -> Result<DispatchOutcome> {
         let mut outcomes=self.dispatch_plans(std::slice::from_ref(&plan),Some(origin)).await?;
         outcomes.pop().ok_or_else(||NarouError::Platform("enqueue produced no outcome".into()))?.map_err(NarouError::Platform)
@@ -1040,10 +1049,8 @@ impl WorkerRuntime {
         }
         // 取得はレーンへ割り当てる。割り当てに失敗しても行は台帳に残るので、
         // 次のディスパッチ/クロンが回収する (ジョブは失われない)。
-        if acquisitions > 0 {
-            if let Err(error) = self.dispatch_acquisition().await {
-                console_log!("acquisition dispatch failed: {error}");
-            }
+        if acquisitions > 0 && let Err(error) = self.dispatch_acquisition().await {
+            console_log!("acquisition dispatch failed: {error}");
         }
         Ok(results)
     }
@@ -1168,7 +1175,9 @@ impl WorkerRuntime {
     }
 }
 
-/// Transfer decisions and byte reads always use primary-bound, uncached stores.
+/// Transfer decisions and byte reads always use primary-bound stores.
+/// Site definitions are the one deliberate exception: they use the read
+/// APIs' 30 second isolate cache (see the `load_site_settings` call below).
 /// This lightweight composition does not require queue bindings.
 pub(crate) async fn build_transfer_service(env: &Env) -> std::result::Result<(narou_rs::application::transfer::TransferService,narou_rs::application::transfer::AuthScope,Arc<crate::transfer::journal::D1TransferJournal>),narou_rs::application::transfer::TransferError> {
     use narou_rs::application::transfer::{AuthScope,TransferBuildInfo,TransferError,TransferService};
@@ -1176,16 +1185,31 @@ pub(crate) async fn build_transfer_service(env: &Env) -> std::result::Result<(na
     let error=|e:worker::Error|TransferError::Platform{message:e.to_string()};
     let db=DbHandle::primary(Arc::new(env.d1("DB").map_err(error)?));
     let stores=build_object_stores(env,&db,crate::budget::SubrequestBudget::new(),true,false).await.map_err(error)?;
-    let d1=Arc::new(D1ObjectStore::new(db.clone()));
-    let (stage,s3):(Arc<dyn TransferStageStore>,bool)=match stores.stage_store {Some(store)=>(store,true),None=>(d1.clone(),false)};
+    let stage = stores.stage_store.map(|store| store as Arc<dyn TransferStageStore>);
     let journal=Arc::new(crate::transfer::journal::D1TransferJournal::new(db.clone()));
     let candidate=crate::content_store::nonce().map_err(|e|TransferError::Platform{message:e.to_string()})?;
-    db.prepare("INSERT OR IGNORE INTO app_state(scope,key,value_json,value_yaml) VALUES('inv','transfer_library_id',?,?)").bind(&[serde_json::to_string(&candidate).map_err(|e|TransferError::Platform{message:e.to_string()})?.into(),candidate.into()]).map_err(error)?.run().await.map_err(error)?;
-    let id=db.prepare("SELECT value_json FROM app_state WHERE scope='inv' AND key='transfer_library_id'").first::<String>(Some("value_json")).await.map_err(error)?.ok_or_else(||TransferError::Platform{message:"library transfer identity is missing".into()})?;
+    // INSERT OR IGNORE + SELECT in one D1 batch round trip: the batch is
+    // transactional, so the SELECT always observes the insert's effect
+    // (exactly one of the two rows, ours or a pre-existing identity).
+    #[derive(Deserialize)]
+    struct LibraryIdRow { value_json: String }
+    let insert=db.prepare("INSERT OR IGNORE INTO app_state(scope,key,value_json,value_yaml) VALUES('inv','transfer_library_id',?,?)").bind(&[serde_json::to_string(&candidate).map_err(|e|TransferError::Platform{message:e.to_string()})?.into(),candidate.into()]).map_err(error)?;
+    let select=db.prepare("SELECT value_json FROM app_state WHERE scope='inv' AND key='transfer_library_id'");
+    let results=db.batch(vec![insert,select]).await.map_err(error)?;
+    crate::d1_repository::ensure_batch_success(&results).map_err(|e|TransferError::Platform{message:e.to_string()})?;
+    let id=results.get(1).ok_or_else(||TransferError::Platform{message:"library transfer identity is missing".into()})?.results::<LibraryIdRow>().map_err(error)?.into_iter().next().ok_or_else(||TransferError::Platform{message:"library transfer identity is missing".into()})?.value_json;
     let scope=AuthScope{library_id:serde_json::from_str(&id).map_err(|e|TransferError::Platform{message:e.to_string()})?,principal:"admin".into()};
     let key=crate::secrets::require(env,"NAROU_RS_LOGIN_KEY").await.map_err(error)?;
-    let sites=crate::bundled_sites::load_site_settings_uncached(&stores.objects).await.map_err(|e|TransferError::Platform{message:e.to_string()})?;
-    let backend=Arc::new(crate::transfer::backend::WorkerTransferBackend::new(db,journal.clone(),stores.objects,stores.assets,stage,d1,s3,key.into_bytes(),sites));
+    // Same 30s isolate cache as the read APIs: naively this cost a D1
+    // list plus every user YAML read on *every* transfer request, which
+    // dominated small advance/upload calls. `sites.rs` invalidates the
+    // cache on same-isolate writes; a definition changed through another
+    // isolate (or out-of-band) is picked up within the 30s TTL, which is
+    // the documented tradeoff in `bundled_sites.rs`. The transfer backend
+    // only consults sites at publication time (URL matching / attribute
+    // classification), never for byte identity or session admission.
+    let sites=crate::bundled_sites::load_site_settings(&stores.objects).await.map_err(|e|TransferError::Platform{message:e.to_string()})?;
+    let backend=Arc::new(crate::transfer::backend::WorkerTransferBackend::new(db,journal.clone(),stores.objects,stores.assets,stage,key.into_bytes(),sites));
     let build_id=option_env!("NAROU_TRANSFER_BUILD_ID").filter(|id|id.len()==64&&id.bytes().all(|b|b.is_ascii_hexdigit())).map(str::to_owned);
     let build=TransferBuildInfo{wasm_build_id:build_id,abi_version:option_env!("NAROU_TRANSFER_ABI_VERSION").filter(|id|*id=="2").map(str::to_owned)};
     Ok((TransferService::new(backend,journal.clone(),Arc::new(SystemClock),build),scope,journal))
@@ -1202,6 +1226,10 @@ pub struct ReadServices {
     pub db: DbHandle,
     /// 挿絵を S3 に置く構成のときだけ入る（presigned URL を作るのに使う）。
     pub s3_illustrations: Option<Arc<S3Store>>,
+    /// Stage/content S3 store (same instance as `WorkerObjectStores::stage_store`).
+    /// Browser EPUB plans presign converted-text blobs through it; `None` in
+    /// D1-only deployments, where plans fall back as unsupported.
+    pub s3_presign: Option<Arc<S3Store>>,
 }
 
 /// Build the application services (read-only API surface).
@@ -1216,7 +1244,7 @@ pub async fn build_read_services(env: &Env) -> worker::Result<ReadServices> {
     let reader = crate::worker_role::is_reader(env)?;
     let db = DbHandle::primary(Arc::new(env.d1("DB")?));
     let subrequests = crate::budget::SubrequestBudget::new();
-    let WorkerObjectStores { objects, assets, s3_illustrations, .. } =
+    let WorkerObjectStores { objects, assets, s3_illustrations, stage_store, .. } =
         build_object_stores(env, &db, subrequests, false, reader).await?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let freeze = Arc::new(D1FreezeStore::new(db.clone()));
@@ -1253,6 +1281,7 @@ pub async fn build_read_services(env: &Env) -> worker::Result<ReadServices> {
         conversion,
         db,
         s3_illustrations,
+        s3_presign: stage_store,
     })
 }
 

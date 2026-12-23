@@ -85,6 +85,7 @@ pub(crate) struct WebListInputs {
     pub(crate) hidden: Option<narou_rs::hidden::HiddenState>,
     pub(crate) members: narou_rs::virtual_novel::VirtualNovelMembers,
     pub(crate) raw_members: Option<String>,
+    pub(crate) virtual_member_ncodes: BTreeMap<i64, Vec<String>>,
     pub(crate) attribute_tags_enabled: bool,
 }
 
@@ -193,6 +194,7 @@ impl D1NovelRepository {
             hidden: None,
             members: Default::default(),
             raw_members: None,
+            virtual_member_ncodes: BTreeMap::new(),
             attribute_tags_enabled: false,
         };
         for row in state.results::<StateRow>().map_err(worker_error)? {
@@ -209,7 +211,41 @@ impl D1NovelRepository {
                 _ => unreachable!("unexpected list setting"),
             }
         }
+        inputs.virtual_member_ncodes = self.virtual_member_ncodes(&inputs.members).await?;
         Ok(inputs)
+    }
+
+    /// Fold the members' D1 ncodes per virtual novel for Web/API search.
+    async fn virtual_member_ncodes(
+        &self,
+        members: &narou_rs::virtual_novel::VirtualNovelMembers,
+    ) -> Result<BTreeMap<i64, Vec<String>>> {
+        if members.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        #[derive(Deserialize)]
+        struct MemberNcodeRow {
+            id: i64,
+            ncode: Option<String>,
+        }
+        let ids: Vec<i64> = members.all_member_ids().into_iter().collect();
+        let json = serde_json::to_string(&ids).map_err(worker_error)?;
+        let primary = self.primary();
+        let statement = primary.prepare(
+            "SELECT id, ncode FROM novels WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))",
+            vec![BindValue::Text(json)],
+        )?;
+        let rows = statement
+            .all()
+            .await
+            .map_err(worker_error)?
+            .results::<MemberNcodeRow>()
+            .map_err(worker_error)?;
+        let lookup: HashMap<i64, Option<String>> = rows
+            .into_iter()
+            .map(|row| (row.id, row.ncode))
+            .collect();
+        Ok(members.member_ncodes(|id| lookup.get(&id).and_then(|ncode| ncode.as_deref())))
     }
 
     /// A buffered metadata listing has one commit point: rows, counts and
@@ -227,6 +263,49 @@ impl D1NovelRepository {
     ) -> Result<narou_rs::platform::repository::NovelMetadataPage> {
         self.metadata_snapshot(query, None, MetadataView::RawList).await?
             .map(|(page, _)| page).ok_or_else(|| worker_error("missing raw list snapshot"))
+    }
+
+    /// Read membership, the corresponding records, and their gate state in
+    /// one primary transaction. This metadata-only response does not read any
+    /// content objects; those still require their own reader admissions.
+    pub(crate) async fn virtual_list_snapshot(
+        &self,
+    ) -> Result<(narou_rs::virtual_novel::VirtualNovelMembers, BTreeMap<i64, NovelRecord>)> {
+        let primary = self.primary();
+        let rows_sql = format!(
+            "WITH groups AS (
+                SELECT CAST(g.key AS INTEGER) AS book_id, g.value AS members
+                FROM app_state a, json_each(a.value_json) g
+                WHERE a.scope='inv' AND a.key='virtual_novel_members'
+             ), wanted AS (
+                SELECT book_id FROM groups
+                UNION
+                SELECT CAST(m.value AS INTEGER) FROM groups g, json_each(g.members) m
+             )
+             {} WHERE n.id IN (SELECT book_id FROM wanted)",
+            novel_codec::NOVEL_SELECT_SQL,
+        );
+        let results = primary.db.batch(vec![
+            primary.db.prepare(crate::virtual_novels::SELECT_SQL),
+            primary.db.prepare(rows_sql),
+            primary.db.prepare(ClosedMetadataGates::SELECT),
+        ]).await.map_err(worker_error)?;
+        ensure_batch_success(&results)?;
+        let [membership, rows, gates]: [_; 3] = results.try_into()
+            .map_err(|_| worker_error("incomplete virtual list snapshot"))?;
+        #[derive(Deserialize)]
+        struct MembershipRow { value_json: String }
+        let groups = match membership.results::<MembershipRow>().map_err(worker_error)?.into_iter().next() {
+            Some(row) => serde_json::from_str(&row.value_json).map_err(worker_error)?,
+            None => narou_rs::virtual_novel::VirtualNovelMembers::default(),
+        };
+        let closed = ClosedMetadataGates::from_result(gates)?;
+        let mut records = BTreeMap::new();
+        for record in rows_from_result(rows)? {
+            closed.check(&record.sitename, &record.file_title, record.use_subdirectory)?;
+            records.insert(record.id, record);
+        }
+        Ok((groups, records))
     }
 
     pub(crate) async fn metadata_record(&self, id: NovelId) -> Result<Option<NovelRecord>> {
@@ -291,6 +370,12 @@ impl D1NovelRepository {
             )?);
         }
         let count_statement = |filter: &NovelFilter| {
+            // `NovelFilter::all()` has no hidden/exclusion terms, so an
+            // unrestricted count is the maintained total; restricted
+            // filters (including hidden-state exclusions) count for real.
+            if filter.is_unrestricted() {
+                return primary.prepare(TOTAL_COUNT_SQL, vec![]);
+            }
             let SqlQuery { sql, binds } = novel_query::count_sql(filter, |bind| bind);
             primary.prepare(&sql, binds)
         };
@@ -488,6 +573,34 @@ pub(crate) fn push_tag_statements(db: &DbHandle, id: i64, tags: &[String], state
 }
 
 impl NovelRepository for D1NovelRepository {
+    fn touch_book_guarded<'a>(
+        &'a self, fence: &'a narou_rs::platform::WriteFence, record: &'a NovelRecord, at: chrono::DateTime<chrono::Utc>,
+    ) -> PlatformFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let primary = self.primary();
+            let storage = crate::d1_object_store::D1ObjectStore::new(primary.db.clone());
+            let token = crate::content_store::nonce()?;
+            let statements = vec![
+                storage.open_guard(fence, &token)?,
+                primary.prepare(
+                    "UPDATE novels SET last_update=?1
+                     WHERE id=?2 AND sitename=?3 AND file_title=?4 AND use_subdirectory=?5
+                     AND NOT EXISTS(SELECT 1 FROM novel_gate_bindings WHERE novel_id=?2 AND prefix<>?6)",
+                    vec![
+                        BindValue::Text(novel_codec::format_time(Some(at)).unwrap()),
+                        BindValue::Int(record.id), BindValue::Text(record.sitename.clone()),
+                        BindValue::Text(record.file_title.clone()), BindValue::Int(i64::from(record.use_subdirectory)),
+                        BindValue::Text(fence.prefix.as_ref().trim_end_matches('/').into()),
+                    ],
+                )?,
+                primary.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE abs(-9223372036854775808) END", vec![])?,
+                storage.finish_publication_guard(&token)?,
+            ];
+            let results = primary.db.batch(statements).await.map_err(worker_error)?;
+            ensure_batch_success(&results)
+        })
+    }
+
     fn allocate_id_for_job<'a>(&'a self,owner:&'a Arc<narou_rs::platform::JobExecutionOwner>)->PlatformFuture<'a,Result<narou_rs::platform::NovelIdReservation>>{Box::pin(self.allocate_job_creation(owner))}
     fn resume_id_for_job<'a>(&'a self,owner:&'a Arc<narou_rs::platform::JobExecutionOwner>,id:NovelId,generation:i64)->PlatformFuture<'a,Result<narou_rs::platform::NovelIdReservation>>{Box::pin(self.resume_job_creation(owner,id,generation))}
     fn reserve_create<'a>(&'a self,fence:&'a narou_rs::platform::WriteFence,reservation:&'a narou_rs::platform::NovelIdReservation,toc_url:&'a str)->PlatformFuture<'a,Result<()>>{Box::pin(self.reserve_creation(fence,reservation,toc_url))}
@@ -579,7 +692,13 @@ impl NovelRepository for D1NovelRepository {
     }
 
     fn count<'a>(&'a self, filter: &'a NovelFilter) -> PlatformFuture<'a, Result<u64>> {
-        let SqlQuery { sql, binds } = novel_query::count_sql(filter, |bind| bind);
+        // Unrestricted means every novel, so the maintained total is exact;
+        // any restricted filter keeps its real COUNT(*).
+        let SqlQuery { sql, binds } = if filter.is_unrestricted() {
+            SqlQuery { sql: TOTAL_COUNT_SQL.to_string(), binds: Vec::new() }
+        } else {
+            novel_query::count_sql(filter, |bind| bind)
+        };
         Box::pin(async move {
             let statement = self.prepare(&sql, binds)?;
             let row = statement
@@ -771,6 +890,12 @@ impl D1FreezeStore {
 
 const FROZEN_IDS_SQL: &str = "SELECT novel_id AS id FROM frozen_novels ORDER BY novel_id";
 
+/// Exact all-novels total from the single-row counter migration 0026
+/// maintains with insert/delete triggers. Only unrestricted filters may
+/// use it (see `NovelFilter::is_unrestricted`); filtered counts keep
+/// their real `COUNT(*)`.
+const TOTAL_COUNT_SQL: &str = "SELECT total AS count FROM novel_total_count WHERE id=1";
+
 /// isolate ごとの凍結 ID キャッシュ。一覧の描画や検索のたびに読んでいた
 /// ため (1 回 = D1 往復 1 回)、書き込み側 (`set_frozen`) で即時無効化し、
 /// 他の isolate は TTL で追従する。
@@ -801,7 +926,8 @@ impl FreezeStore for D1FreezeStore {
 
 impl FreezeMutationStore for D1FreezeStore {
     fn set_frozen_guarded_many<'a>(&'a self,fences:&'a [narou_rs::platform::WriteFence],ids:&'a [NovelId],frozen:bool)->PlatformFuture<'a,Result<()>>{Box::pin(async move{
-        if ids.is_empty(){return Ok(());}if fences.is_empty(){return Err(NarouError::Platform("freeze has no captured fence".into()));}
+        if ids.is_empty(){return Ok(());}
+        if fences.is_empty(){return Err(NarouError::Platform("freeze has no captured fence".into()));}
         let db=self.db.primary_view();let repository=D1NovelRepository::new(db.clone());let records=repository.get_many_current(ids).await?;
         let storage=crate::d1_object_store::D1ObjectStore::new(db.clone());let mut statements=Vec::new();let mut tokens=Vec::with_capacity(fences.len());
         for fence in fences{let token=crate::content_store::nonce()?;statements.push(storage.open_guard(fence,&token)?);tokens.push(token);}
@@ -1374,7 +1500,7 @@ fn record_binds(record: &NovelRecord) -> Result<Vec<BindValue>> {
 mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
-    use narou_rs::db::novel_query::{self, select_sql, sort_direction, WhereSql};
+    use narou_rs::db::novel_query::{self, sort_direction, WhereSql};
     use narou_rs::platform::{NovelSortKey, SearchField, SearchTerm};
 
     /// D1's bind type *is* the shared [`NovelBind`], so the tests below run the

@@ -33,6 +33,35 @@ pub(crate) fn collect_expired_stage_files(root: &Path) -> Result<()> {
     collect_expired_stage_files_with(root, |_, file| fs2::FileExt::try_lock_exclusive(file))
 }
 
+/// Process-wide throttle for the automatic stage-expiry sweep in
+/// `stage_stream`. An import stages one file at a time under a cleanup
+/// guard that keeps every key, so sweeping on every stage costs O(F^2)
+/// directory stats; expired stages (24h TTL) only need a periodic pass.
+/// Direct `collect_expired_stage_files` calls are never throttled.
+static LAST_STAGE_CLEANUP_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const STAGE_CLEANUP_INTERVAL_SECS: u64 = 60;
+
+fn stage_cleanup_due_at(last: u64, now: u64) -> bool {
+    last == 0 || now.saturating_sub(last) >= STAGE_CLEANUP_INTERVAL_SECS
+}
+
+fn claim_stage_cleanup_scan() -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|age| age.as_secs())
+        .unwrap_or(0);
+    loop {
+        let last = LAST_STAGE_CLEANUP_SCAN.load(std::sync::atomic::Ordering::Relaxed);
+        if !stage_cleanup_due_at(last, now) { return false; }
+        if LAST_STAGE_CLEANUP_SCAN
+            .compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
 fn stage_file_expired(metadata: &fs::Metadata) -> std::io::Result<bool> {
     Ok(metadata.modified()?.elapsed().is_ok_and(|age| {
         age.as_secs() > crate::platform::staging::STAGE_TTL_SECONDS as u64
@@ -618,7 +647,8 @@ fn atomic_write_bytes_with(
     // supported platform (rename(2) on Unix, MoveFileExW with
     // MOVEFILE_REPLACE_EXISTING on Windows). A preceding exists+remove would
     // only open a window where the destination is missing.
-    temporary.persist(path).map_err(|error| io_error("replace destination", error.error))?;
+    crate::native::fs_retry::persist_named_with_retry(temporary, path)
+        .map_err(|error| io_error("replace destination", error))?;
     Ok(())
 }
 
@@ -670,10 +700,10 @@ pub(crate) fn write_gate_file_with(archive_root: &Path, path: &Path, bytes: &[u8
         // lock acquisitions and memory-speed writes are inside, so parallel
         // mutations contend for milliseconds, not for an fsync chain.
         let revision = begin_gate_revision_write(archive_root)?;
-        temporary.persist(path).map_err(|error| NarouError::Io(error.error))?;
+        crate::native::fs_retry::persist_named_with_retry(temporary, path)?;
         revision.finish()?;
     } else {
-        temporary.persist(path).map_err(|error| NarouError::Io(error.error))?;
+        crate::native::fs_retry::persist_named_with_retry(temporary, path)?;
     }
     sync_transfer_parent(path)?;
     Ok(())
@@ -712,7 +742,7 @@ fn write_gate_revision(archive_root: &Path, value: u64) -> Result<()> {
     let parent = path.parent().ok_or_else(|| NarouError::Platform(format!("object has no parent: {}", path.display())))?;
     let mut temporary = tempfile::Builder::new().prefix(ATOMIC_OBJECT_TEMP_PREFIX).tempfile_in(parent)?;
     temporary.write_all(value.to_string().as_bytes())?;
-    temporary.persist(&path).map_err(|error| NarouError::Io(error.error))?;
+    crate::native::fs_retry::persist_named_with_retry(temporary, &path)?;
     Ok(())
 }
 
@@ -730,7 +760,10 @@ pub(crate) fn begin_gate_revision_write(archive_root: &Path) -> Result<GateRevis
     let lock_path = gate_revision_lock_path(archive_root);
     if let Some(parent) = lock_path.parent() { fs::create_dir_all(parent)?; }
     let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path)?;
-    fs2::FileExt::lock_exclusive(&lock)?;
+    crate::native::fs_retry::lock_with_retry(&lock, true, crate::native::fs_retry::OS_LOCK_RETRY_TIMEOUT)
+        .map_err(|error| if crate::native::fs_retry::is_lock_contention(&error) {
+            NarouError::Platform("novel_busy: OS gate revision lock is held".into())
+        } else { error.into() })?;
     let mut current = read_gate_revision(archive_root)?;
     if current % 2 == 1 {
         current = current.checked_add(1).ok_or_else(|| NarouError::Platform("gate revision overflow".into()))?;
@@ -788,7 +821,10 @@ pub(crate) fn begin_gate_revision_batch(archive_root: &Path) -> Result<GateRevis
     let lock_path = gate_revision_lock_path(archive_root);
     if let Some(parent) = lock_path.parent() { fs::create_dir_all(parent)?; }
     let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lock_path)?;
-    fs2::FileExt::lock_exclusive(&lock)?;
+    crate::native::fs_retry::lock_with_retry(&lock, true, crate::native::fs_retry::OS_LOCK_RETRY_TIMEOUT)
+        .map_err(|error| if crate::native::fs_retry::is_lock_contention(&error) {
+            NarouError::Platform("novel_busy: OS gate revision lock is held".into())
+        } else { error.into() })?;
     let mut current = read_gate_revision(archive_root)?;
     if current % 2 == 1 {
         current = current.checked_add(1).ok_or_else(|| NarouError::Platform("gate revision overflow".into()))?;
@@ -1059,8 +1095,10 @@ impl AssetStore for NativeObjectStore {
 
     fn stage_stream<'a>(&'a self, stream: AssetStream) -> PlatformFuture<'a, Result<crate::platform::staging::StagedAsset>> {
         Box::pin(async move {
-            let this = self.clone();
-            run_blocking(move || collect_expired_stage_files(&this.root)).await?;
+            if claim_stage_cleanup_scan() {
+                let this = self.clone();
+                run_blocking(move || collect_expired_stage_files(&this.root)).await?;
+            }
             let stage=crate::platform::staging::stage(self, stream).await?;
             run_scoped_blocking(||self.save_verified_file(&stage.key,stage.size,&stage.sha256))?;Ok(stage)
         })
@@ -1114,7 +1152,7 @@ impl AssetStore for NativeObjectStore {
             run_blocking(move || {
                 if origin_store.writer_for_key(&origin_key)?.is_some(){return Err(NarouError::Platform("novel_epoch_conflict: admission changed during stream".into()));}
                 temporary.as_file().sync_all()?;
-                temporary.persist(path).map_err(|error| NarouError::Io(error.error))?;
+                crate::native::fs_retry::persist_named_with_retry(temporary, &path)?;
                 Ok(())
             }).await?;
             Ok(())
@@ -1149,7 +1187,7 @@ impl AssetStore for NativeObjectStore {
             }
             std::io::copy(&mut input, temporary.as_file_mut())?;
             temporary.as_file().sync_all()?;
-            temporary.persist(destination).map_err(|error| NarouError::Io(error.error))?;
+            crate::native::fs_retry::persist_named_with_retry(temporary, &destination)?;
             Ok(())
         })
     }
@@ -1188,7 +1226,7 @@ impl AssetStore for NativeObjectStore {
                 }
                 false
             };
-            let result = match fs::rename(&source, &destination) {
+            let result = match crate::native::fs_retry::rename_replace_with_retry(&source, &destination) {
                 Ok(()) => Ok(()),
                 Err(_) => fs::copy(&source, &destination).and_then(|_| fs::remove_file(&source)),
             };
@@ -1228,11 +1266,12 @@ impl NativeStore {
         // store variant is chosen.
         crate::native::sqlite::export_yaml::reconcile_cutover_intent(&narou_dir)?;
         if let Some(state) = crate::native::sqlite::state::active_for(&narou_dir) {
+            let readers = state.read_pool();
             return Ok(Self::Sqlite(
                 crate::native::sqlite::object_store::SqliteObjectStore::new(
                     state.conn_ref().clone(),
                     mirror,
-                ),
+                ).with_read_pool(readers),
             ));
         }
         Ok(Self::Fs(mirror))
@@ -1954,7 +1993,7 @@ fn native_db_gate_connection(narou_dir:&Path)->Result<Option<rusqlite::Connectio
     let Some(connection)=connection.take()else{return Ok(None);};
     // Same wait budget as `StateDb::configure`: a short checkpoint or VACUUM
     // must not turn this consult into SQLITE_BUSY.
-    connection.busy_timeout(std::time::Duration::from_secs(5)).map_err(crate::native::sqlite::sqlite_error)?;
+    crate::native::sqlite::config::configure_aux(&connection)?;
     Ok(Some(connection))
 }
 
@@ -2511,7 +2550,7 @@ impl NativeObjectStore {
         let mut proof=self.read_file_proof(stage)?.ok_or_else(||NarouError::Platform("sealed stage file proof missing".into()))?;
         if proof.pending||file_stamp(&from)?!=proof.stamp{return Err(NarouError::Platform("sealed stage file identity changed".into()));}
         proof.source=Some(stage.to_string());proof.pending=true;self.put_file_proof(key,&proof)?;
-        self.ensure_parent_dir(&target)?;fs::rename(&from,&target)?;sync_transfer_parent(&target)?;sync_transfer_parent(&from)?;
+        self.ensure_parent_dir(&target)?;crate::native::fs_retry::rename_replace_with_retry(&from,&target)?;sync_transfer_parent(&target)?;sync_transfer_parent(&from)?;
         proof.stamp=file_stamp(&target)?;proof.pending=false;self.put_file_proof(key,&proof)?;let _=self.forget_file_proof(stage);Ok((proof.stamp.size,proof.sha256))
     }
     pub(crate) fn remove_verified_file(&self,key:&ObjectKey,sha:&str)->Result<()>{
@@ -2535,9 +2574,12 @@ impl NativeObjectStore {
         let path = self.resolve_path(&ObjectKey::try_new(".narou-transfer/.lock/_cutover")?)?;
         self.ensure_parent_dir(&path)?;
         let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
-        let acquired = if exclusive { fs2::FileExt::try_lock_exclusive(&file) } else { fs2::FileExt::try_lock_shared(&file) };
+        let acquired = crate::native::fs_retry::retry_lock_denial(
+            || if exclusive { fs2::FileExt::try_lock_exclusive(&file) } else { fs2::FileExt::try_lock_shared(&file) },
+            crate::native::fs_retry::OS_LOCK_RETRY_TIMEOUT,
+        );
         acquired.map_err(|error| {
-            if error.kind() == std::io::ErrorKind::WouldBlock || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            if crate::native::fs_retry::is_lock_contention(&error) {
                 NarouError::Platform("novel_busy: OS mutation lock is held".into())
             } else { error.into() }
         })?;
@@ -2565,9 +2607,12 @@ impl NativeObjectStore {
         let path = self.resolve_path(&ObjectKey::try_new(format!(".narou-transfer/.lock/{digest}"))?)?;
         self.ensure_parent_dir(&path)?;
         let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
-        let acquired = if reader { fs2::FileExt::try_lock_shared(&lock) } else { fs2::FileExt::try_lock_exclusive(&lock) };
+        let acquired = crate::native::fs_retry::retry_lock_denial(
+            || if reader { fs2::FileExt::try_lock_shared(&lock) } else { fs2::FileExt::try_lock_exclusive(&lock) },
+            crate::native::fs_retry::OS_LOCK_RETRY_TIMEOUT,
+        );
         acquired.map_err(|error| {
-            if error.kind() == std::io::ErrorKind::WouldBlock || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            if crate::native::fs_retry::is_lock_contention(&error) {
                 NarouError::Platform("novel_busy: OS mutation lock is held".into())
             } else { error.into() }
         })?;
@@ -2575,7 +2620,10 @@ impl NativeObjectStore {
         let _readers = if reader {
             let path = self.resolve_path(&ObjectKey::try_new(format!(".narou-transfer/.lock/{digest}.readers"))?)?;
             let file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
-            fs2::FileExt::lock_exclusive(&file)?;
+            crate::native::fs_retry::lock_with_retry(&file, true, crate::native::fs_retry::OS_LOCK_RETRY_TIMEOUT)
+                .map_err(|error| if crate::native::fs_retry::is_lock_contention(&error) {
+                    NarouError::Platform("novel_busy: OS mutation lock is held".into())
+                } else { error.into() })?;
             Some(CutoverLockGuard(file))
         } else { None };
         operation()
@@ -3247,6 +3295,14 @@ mod tests {
             assert_eq!(&bytes[size..], &[5; 19]);
             AssetStore::delete(&store, &stage.key).await.unwrap();
         });
+    }
+
+    #[test]
+    fn stage_cleanup_throttle_allows_first_and_interval_scans_only() {
+        assert!(stage_cleanup_due_at(0, 1_000));
+        assert!(!stage_cleanup_due_at(1_000, 1_059));
+        assert!(stage_cleanup_due_at(1_000, 1_060));
+        assert!(!stage_cleanup_due_at(2_000, 1_000), "clock skew must not force a scan");
     }
 
     #[test]
@@ -4085,4 +4141,3 @@ mod tests {
         assert!(err.to_string().contains("cyclic native namespace link"), "{err}");
     }
 }
-

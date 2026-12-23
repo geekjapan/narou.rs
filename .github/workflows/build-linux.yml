@@ -34,6 +34,9 @@ jobs:
   build:
     name: narou_rs (linux x86_64, lite/GPL)
     runs-on: ubuntu-22.04
+    environment:
+      name: SharedCompilationCache
+      deployment: false
     steps:
       - uses: actions/checkout@v5
 
@@ -42,19 +45,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-release
+          save-if: false
+      - uses: ./.github/actions/setup-sccache
+        with:
+          url: ${{ secrets.WEBDAV_URL }}
+          username: ${{ secrets.WEBDAV_USERNAME }}
+          password: ${{ secrets.WEBDAV_PASSWORD }}
+          key-prefix: ${{ secrets.SCCACHE_WEBDAV_KEY_PREFIX }}
 
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
 
-      - name: Build transfer WASM artifacts
+      - name: Build transfer and GPL browser EPUB WASM artifacts
         run: |
           rustup target add wasm32-unknown-unknown
           node scripts/build-transfer-wasm.mjs --install-bindgen
+          node scripts/build-epub-wasm.mjs --install-bindgen
 
       - name: Build
         env:
           NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
+          NAROU_RS_REQUIRE_EPUB_ARTIFACTS: "1"
         run: |
           cargo build --locked --release --features lite \
             --bin narou_rs --bin narou_rs_backup --bin narou_rs_login
@@ -93,3 +105,5 @@ jobs:
             narou_rs-*-linux-x86_64-gpl.tar.gz
             narou_rs-*-linux-x86_64-gpl.tar.gz.sha256
           retention-days: 30
+      - if: always() && env.SCCACHE_IGNORE_SERVER_IO_ERROR == '1'
+        uses: ./.github/actions/sccache-stats

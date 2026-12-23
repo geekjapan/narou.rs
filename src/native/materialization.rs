@@ -42,8 +42,15 @@ pub fn capture_write_for_record(record: &crate::db::NovelRecord) -> Result<crate
 }
 
 pub fn capture_write_for_id(id: i64) -> Result<crate::application::novel_access::NovelWriteGuard> {
-    let record = crate::native::novel_repository::NativeNovelRepository::new().get_current_sync(id.into())?
-        .ok_or_else(|| NarouError::NotFound(format!("ID: {id}")))?;
+    let record = match crate::native::novel_repository::NativeNovelRepository::new().get_current_sync(id.into())? {
+        Some(record) => record,
+        None => {
+            if let Some(reason) = crate::native::sqlite::state::current_configured_failure() {
+                return Err(NarouError::Platform(format!("sqlite storage unavailable: {reason}")));
+            }
+            return Err(NarouError::NotFound(format!("ID: {id}")));
+        }
+    };
     capture_write_for_record(&record)
 }
 
@@ -275,7 +282,7 @@ impl ConversionInputs {
         let revision = fence.gate_info(lease.prefix()).await?.content_revision;
         let directory = tempfile::Builder::new().prefix(".narou-snapshot-").tempdir_in(root)?;
         let prefix = crate::platform::ObjectKey::try_new(lease.prefix().as_ref())?;
-        for name in ["toc.yaml", "setting.ini", "replace.txt", "converter.yaml", ".illustration_cache.yaml"] {
+        for name in ["toc.yaml", "setting.ini", "replace.txt", "converter.yaml", ".illustration_cache.yaml", crate::application::epub_order::FILE_NAME] {
             copy_asset(objects, lease, &prefix.join(name)?, &directory.path().join(name), None).await?;
         }
         lease.validate().await?;
@@ -386,7 +393,7 @@ pub fn publish_file(
         primary.with_open_write(write.fence(), || {
             let parent = destination.parent().ok_or_else(|| NarouError::Platform("output has no parent".into()))?;
             std::fs::create_dir_all(parent)?;
-            stage.persist(destination).map_err(|error| NarouError::Io(error.error))?;
+            crate::native::fs_retry::persist_named_with_retry(stage, destination)?;
             Ok(())
         })?;
     }

@@ -522,6 +522,35 @@ impl NovelReadLease {
         Ok(Some(bytes))
     }
 
+    pub(crate) fn leased_read_batch_hint(&self) -> Option<usize> {
+        self.objects.leased_read_batch_hint()
+    }
+
+    /// `read_small` のまとめ読み。`keys` を順に読み、object が無い要素は
+    /// `None` として、入力の**接頭辞**を返す (`max_bytes` 分を集めた時点で
+    /// 打ち切る実装があり得るため、呼び出し側は返数分だけ読み位置を進める)。
+    /// admission の検査はこの lease が担い、ストア側はまとめて行える形。
+    pub async fn read_small_many(
+        &mut self,
+        keys: &[ObjectKey],
+        max_bytes: u64,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        for key in keys {
+            if !self.prefix.matches(key) {
+                return Err(key_outside_novel(&self.prefix, key));
+            }
+        }
+        self.refresh().await?;
+        let read = self
+            .objects
+            .read_small_leased_many(&self.prefix, &self.lease, keys, max_bytes)
+            .await?;
+        if !keys.is_empty() && read.is_empty() {
+            return Err(NarouError::Platform("leased batch read returned no objects".into()));
+        }
+        Ok(read)
+    }
+
     /// Recheck immutable references without re-fetching their bodies. Mutable
     /// fallbacks still read through this exact lease, never an unguarded store.
     pub async fn verify_fingerprints<'input>(
@@ -629,6 +658,20 @@ impl NovelReadLease {
 impl ObjectFingerprintReader for NovelReadLease {
     fn read_small<'a>(&'a mut self, key: &'a ObjectKey) -> PlatformFuture<'a, Result<Option<Vec<u8>>>> {
         Box::pin(NovelReadLease::read_small(self, key))
+    }
+
+    fn read_fingerprint_prefix<'a>(
+        &'a mut self, run: &'a [ObjectFingerprint],
+    ) -> PlatformFuture<'a, Result<Vec<Option<Vec<u8>>>>> {
+        Box::pin(async move {
+            let Some(first) = run.first() else { return Ok(Vec::new()) };
+            let Some(limit) = self.leased_read_batch_hint() else {
+                return Ok(vec![self.read_small(&first.key).await?]);
+            };
+            let keys: Vec<_> = run.iter().take(limit.max(1)).map(|f| f.key.clone()).collect();
+            // No need to retain a second section snapshot to verify it.
+            self.read_small_many(&keys, crate::platform::staging::ASSET_CHUNK_BYTES as u64).await
+        })
     }
 }
 

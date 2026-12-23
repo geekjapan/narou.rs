@@ -1,6 +1,6 @@
 # narou.rs コマンド互換性ドキュメント
 
-narou.rb 全24コマンドのオプション・挙動と、Rust 側の実装状況・要件を整理する。Rust 拡張の `db` (SQLite 管理 DB 保守)・`illust` (挿絵メンテナンス)・`login` (ログイン情報管理)・`author` (作者追跡)・`hidden` (非表示設定)・`virtual` (バーチャル小説)・`export`/`import` (小説データ転送) を含む 32 コマンドを網羅する。
+narou.rb 全24コマンドのオプション・挙動と、Rust 側の実装状況・要件を整理する。Rust 拡張の `db` (SQLite 管理 DB 保守)・`illust` (挿絵メンテナンス)・`login` (ログイン情報管理)・`author` (作者追跡)・`hidden` (非表示設定)・`virtual` (バーチャル小説)・`epub-order` (EPUB 話順)・`export`/`import` (小説データ転送) を含む 33 コマンドを網羅する。
 
 ---
 
@@ -105,11 +105,11 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 | `author` | — (Rust 拡張) | ✅ 完了 | 追跡する作者を登録すると (`narou author add <作者ページURL>`)、`narou update`（対象省略の一括更新）の後段で新しい作品を自動追加する（個別更新では追跡しない）。`add`/`list`/`remove`/`check`。作者ページの認識と作品一覧の取得はサイト定義 (`author_url` / `author_api_url` / `author_novel_pattern` / `author_work_url`) が担う。Pixiv は `preprocess:` の DSL が `author_novel::` / `author_series::` / `author_comic_series::` を emit し、シリーズに属する話/ページは `author_series_episodes_url` / `author_comic_series_pages_url` で除く (作品単位 = 単体小説 + 小説シリーズ + 漫画シリーズ + 単体イラスト・漫画)。`check --dry-run` は追加予定の URL だけを表示 |
 | `hidden` | — (Rust 拡張) | ✅ 完了 | 作品・タグ・作者・サイトを一覧から非表示にする。`add`/`remove`/`list`/`clear`。`add 123 --tag 秘密 --author 作者名 --site kakuyomu.jp` のように単位を指定でき、タグ非表示はそのタグを持つ作品も隠す。設定は在庫 `hidden`（Native は `.narou/hidden.yaml` / SQLite `app_state`、Worker は D1 `app_state`）に保存し、`narou list --show-hidden` と Web UI の「非表示も表示」で解除表示できる。更新・変換などの内部処理は非表示作品も対象 |
 | `virtual` | — (Rust 拡張) | 🟡 部分 | 複数の実小説を `vs_<ID>` の 1 作品として `novels` に登録する。`add`（タイトル・作者・サイト・タグ・メンバー・`--attribute`）/`append`（既存の仮想小説へメンバーを追加）/`list`/`order`/`attribute`/`remove`、Web API `/api/virtual_novels`（`POST /{id}/members` で追加）、Web UI の登録・追加・並べ替え・変換・削除を実装。仮想小説には `vs_<ID>` タグが付き、hidden tag で非表示にできる。メンバー行は一覧から自動除外。`convert vs_<ID>` はメンバーを登録順に結合した EPUB を出力する。本文・章見出し・画像参照の結合は Native／Worker 共通で、同名の挿絵を作品ごとに区別し、仮想小説自身の変換設定を適用する。Web の結合 EPUB はメンバー変更を反映するため毎回生成する。`append` は共通の集計処理でタグ・話数・最新話掲載日を再計算し、既に別の仮想小説に属する作品と仮想小説自身は拒否する。登録・追加・削除は作品と所属情報を同じ保存境界で更新し、競合で別の変更を消さず、保存失敗時も片方だけ変更しない（YAML のプロセス強制終了時の制約は設計資料を参照）。破損した所属情報はエラーにする。属性タグ (小説 / 漫画) はメンバーの属性から自動分類し、混在時だけ `add --attribute` / `attribute <vs_ID> <小説|漫画>` で利用者が選べる。Worker は登録・一覧・並べ替え・メンバー追加・削除 API と結合 EPUB ダウンロードに対応 |
-| `export` | — (Rust 拡張) | ✅ 完了 | 選択した作品を ZIP に書き出す (`narou export <target>... -o file.zip`)。`toc.yaml`・本文・`setting.ini`・`replace.txt`・`converter.yaml`・挿絵・EPUB を含み、`manifest.json` にメタデータと SHA-256 を記録。DB-only の作品も一時的に実体化して書き出す |
+| `export` | — (Rust 拡張) | ✅ 完了 | 選択した作品を ZIP に書き出す (`narou export <target>... -o file.zip`)。`toc.yaml`・本文・`setting.ini`・`replace.txt`・`converter.yaml`・挿絵・EPUB を含み、`manifest.json` にメタデータと SHA-256 を記録。挿絵は内容 SHA-256 ごとの共有ブロブ `blobs/<sha256>` に 1 回だけ格納し、複数作品の重複分を省く。DB-only の作品も一時的に実体化して書き出す |
 | `import` | — (Rust 拡張) | ✅ 完了 | `narou export` の ZIP を取り込む (`narou import file.zip [--overwrite|--skip]`)。`toc_url` が一致する既存作品は上書き/スキップ、無い作品は新しい ID で追加。書込みは YAML / SQLite / S3 挿絵の各バックエンドの ObjectStore 経由で行い、古いアーカイブで既存本文を削らない。Web は ZIP 全体の POST ではなく `/api/transfer/v2` へ移行・統合検証中（詳細は転送節） |
 | `login` | — (Rust 拡張) | ✅ 完了 | ブラウザ端末で `narou_rs_login` が取得したログイン Cookie の受け入れ側。`list`/`import`/`export`/`rename`/`order`/`clear` を実装。**サイトごとに複数の「名前つきログイン」を試行順つきで保持**し、1 ログインが複数ホストの Cookie を持つ (ブラウザのセッションがホストをまたぐため)。保存値は `.narou/login.key` (または `NAROU_RS_LOGIN_KEY`) の鍵で `enc:v1:` 暗号化され、書き出しファイルは `--passphrase` で Argon2id→XChaCha20-Poly1305 暗号化。Web UI 設定の「ログイン」タブと `GET /api/login`、`POST /api/login/import\|rename\|order`、`DELETE /api/login/{site}`、`DELETE /api/login/{site}/{index}` も対応 |
 | `api` | — (Rust 拡張) | ✅ 完了 | 外部公開 API (`/api/v1`・`/api/v2`) の Bearer トークン管理。`create`/`list`/`delete`/`info`。設定ページの「外部API」タブからも同じ操作ができる。v2 は v1 の読み取りを維持して取得・更新ジョブと状態確認を追加する。詳細は [`docs/external-api.md`](docs/external-api.md) |
-| `db` | — (Rust 拡張) | ✅ 完了 | SQLite 管理 DB の保守。`verify` / `export-yaml [--out\|--in-place]` / `vacuum` / `repair-freeze [--dry-run]`。既定は YAML 管理で、SQLite は Web UI 初回ツアーまたは `.narou/storage-backend` マーカーによる opt-in。`repair-freeze` は旧ビルドが残した `freeze.yaml.imported-*` から失われた凍結状態を復旧する |
+| `db` | — (Rust 拡張) | ✅ 完了 | SQLite 管理 DB と本文データの保守。`verify` / `export-yaml [--out\|--in-place]` / `vacuum` / `repair-freeze [--dry-run]` / `repair-sections [target...] [--dry-run]`。既定は YAML 管理で、SQLite は Web UI 初回ツアーまたは `.narou/storage-backend` マーカーによる opt-in。`repair-freeze` は旧ビルドが残した `freeze.yaml.imported-*` から失われた凍結状態を復旧し、`repair-sections` は本文と TOC の世代不整合を残存本文から修復する |
 | `help` | ✅ | ✅ 完了 | トップレベル help、初回未初期化 help、各コマンド `-h` の詳細文・Examples・convert Configuration・setting Variable List まで同期 |
 | `version` | ✅ | ✅ 完了 | `-v`/`--version` と `--more` を実装。出力順序、help 文言、AozoraEpub3 探索、失敗時メッセージを Ruby 版に揃えた |
 | `log` | ✅ | ✅ 完了 | `--num`, `--tail`, `--source-convert`, `<path>` を実装。最新ログ選択、`.narou/local_setting.yaml` の `log.*` 既定値、`*_convert` フィルタも対応 |
@@ -119,6 +119,7 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 | `inspect` | ✅ | ✅ 完了 | `調査ログ.txt` 表示、変換時ログ生成、`convert.inspect`、summary/full display、括弧/kana/前後書き系、挿絵保存成功/失敗、textfile の `enable_enchant_midashi` 推奨 INFO まで実装 |
 | `csv` | ✅ | ✅ 完了 | CSV export/import、`-o` / `-i`、`url` ヘッダー必須、download 経由 import を実装 |
 | `trace` | ✅ | ✅ 完了 | `trace_dump.txt` を表示。panic 時に保存されたバックトレースを読む |
+| `epub-order` | — (Rust 拡張) | ✅ 完了 | EPUB の話順を表示・保存・解除する |
 
 ---
 
@@ -182,12 +183,18 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 - 索引 (`.illustration_cache.yaml`) が知っている挿絵でも、`<prefix>/挿絵` の一覧に実体が無ければ取り直す (自己修復)。索引が空でないときだけ 1 小説 1 回一覧するので、通常の更新に余分な往復は付かない (2026-10-08 修正)
 - 保存に成功した挿絵は、その取得処理が保持する実体一覧にも直ちに反映する。同じ画像が抽出本文と取得直後の HTML に重複して現れても取り直さず、保存に失敗した画像を「実体あり」とは扱わない。Native / Worker の共通処理で、欠落画像の自己修復は維持する
 - ハーメルンのタグ抽出は `webnovel/syosetu.org.yaml` の詳細表・目次ページ両方のパターンで行い、短編ページのあらすじ・本文をタグとして取り込まない
+- ハーメルンのサイト定義 2.0 は目次の色分けと本文の追加属性に対応。`require_body: true` のサイトでは本文を抽出できなかった話をエラーにし、保存済みの本文を空で上書きしない。未指定の場合は従来どおり前書き・後書きだけの話も許可する。
+- ハーメルンのサイト定義 2.1 は、目次でマーク・日付・改稿欄がない話も取得する。題名が空の行は飛ばし、次の話の題名や日時を混ぜない。
 - Pixiv (`webnovel/www.pixiv.net.yaml`) は小説 / 小説シリーズ / イラスト・漫画 (`/artworks/A`) / 漫画シリーズ (`/user/U/series/S`) の 4 種を扱い、ncode は `n`/`s`/`a`/`c` + ID。イラストは 1 話・本文がページ画像のみ、漫画シリーズは各作品を 1 話とする連載。取得先 API は `toc_url` の `by_target` (ターゲット URL ごとのテンプレート) で切り替える
+- 作者追跡で追加する Pixiv 漫画シリーズのリンクは `/user/U/series/S` の作品ページを使う。旧版の Ajax リンクや表示用 URL が未記録の作品も、次の更新成功時にサイト定義の `display_url` から同じ作品のページを特定できればリンクを直す。作品 ID・取得先 URL は変わらない。
+- Pixiv 漫画シリーズの更新では、ログイン後の作品情報で閲覧できることが分かる通常の画像について、変更のない話の画像一覧を取り直さない。新着・変更のあった話、マイピク限定や閲覧制限のあるうごイラの画像確認は従来どおり行う。
+- Pixiv 漫画シリーズに属する作品も、個別の `/artworks/A` を直接指定したときはその作品だけを登録できる。
 - Pixiv (`webnovel/www.pixiv.net.yaml`) は `/ajax/*` の JSON を `preprocess:` DSL で中間テキスト化して取得する。単体作品 URL (`/novel/show.php?id=N`) は短編 (novel_type 2) として 1 話、シリーズ URL (`/novel/series/S`) は目次 30 話ずつの複数ページ取得で全話を登録する。シリーズの 1 話 URL はその話だけを単体作品として登録する
 - Pixiv 小説シリーズのタグは、シリーズ自身と全話の目次メタデータから収集する。後続ページや後半の話だけに付いたタグも初出順に重複除去し、`auto-add-tags=true` なら本文を再取得しない更新でも追加する。既存の手動タグは保持する。サイト固有の抽出は YAML (`version: 1.6`)、ページ間の収集・統合は共通 downloader が担う。漫画シリーズはシリーズ情報にタグが無く各話の作品 API (`/ajax/illust/{workId}`) にだけタグがあるため、同じ仕組みで各話のタグを統合する (2026-10-21 修正)。
 - Pixiv の ncode はサイト定義の `ncode:` キーで `n` + 数値 (小説) / `s` + 数値 (小説シリーズ) / `a` + 数値 (イラスト・漫画) / `c` + 数値 (漫画シリーズ) を組み立てる。URL の数値だけでは作品種別をまたいで衝突するため
 - なろう式の ncode 判定 (`n\d+[a-z]+`) に当たらない ncode は、タイトル一致が無いときに ncode 一致で解決する (`n29204764` / `s16299140` などを `update` / `convert` の対象に指定できる)
 - Pixiv の挿絵 (`[pixivimage:]` / `[uploadedimage:]`) は DSL の `fetch_json` で画像 URL を解決し (`[uploadedimage:]` は同じ応答から解決)、`illust_grep_pattern` が `挿絵/` へローカライズする。解決できなかった参照は `<!--...-->` の目印だけ残す
+- Pixiv 小説の本文挿絵はタグ単位で画像に変換する。連続する挿絵や直後の本文が画像 URL に混ざらない。旧版で保存した対象作品は次に更新したとき一度だけ本文を再取得して修復する。PC 版の Web UI 起動時と Workers の定期処理では、凍結・停止中を除いた対象を、既存の更新キューに少しずつ自動登録する。作品の削除は不要。画像取得に失敗した作品は完了とせず、次回の作品更新で再試行する。同じキューで、漫画シリーズに残った API 形式の表示リンクも更新する。作品データの取得先は変えない。
 - Pixiv のアニメーション挿絵（うごイラ）はフレーム ZIP として取得され、`illustration-animation` feature（native と Worker の両方で有効）で APNG に組み立てて `挿絵/` へ保存する。`zip` は wasm でも動くよう純 Rust の deflate バックエンドに絞ってある
 - Pixiv の小説・漫画シリーズは、目次の `isMasked` / `viewableType`、明示的な閲覧制限応答、作品単位の 404 を YAML / DSL で判定し、保存ログインでも読めない話を除いて閲覧可能分を取得する。漫画の `page.total` とシリーズ総数の差も部分一覧とし、中間の話だけが落ちる場合もログインを試す。小説のページ送りは可視サムネイル数ではなく `seriesContents` の話順を使い、隠れた 30 話目の後にある 31 話目も辿る。HTTP 403 はマイピク・非公開とは決めつけず取得エラーとして扱い、公開うごイラの `original: null` だけでも除外しない。
 - アルファポリス (`webnovel/www.alphapolis.co.jp.yaml`, version 1.5) は小説トップ・各話 URL を作品トップへ正規化し、埋め込み JSON の配列順で無料公開・レンタル済みの話を取得する。未レンタル話は部分一覧として検出し、保存 Cookie で閲覧可能な話が増えれば採用、制限が残れば取得範囲を警告する。章名は最初に閲覧できる話へ付け、全話が閲覧不可の章は出力しない。本文はセッション Cookie と CSRF 付きフォーム POST で取得する。Native の確認トークン更新は、通常のブラウザ遷移でサイト自身が発行した Cookie を使う方式に対応する（既定オフ、発行されなければ取得は再開しない）。R18 は `over18` の同意に従い、電子書籍特典や CAPTCHA は本文として保存しない。サイト固有の処理はすべて YAML / DSL に置く。
@@ -262,6 +269,7 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 - `-f`/`--force`: 凍結小説も更新
 - `-s`/`--sort-by KEY`: 更新順ソート（設定 `update.sort-by` にも対応）。有効キーは `db::sort_keys` (`src/db/sort.rs`) の `id`, `last_update`, `general_lastup`, `last_check_date`, `title`, `author`, `sitename`, `novel_type`, `tags`, `general_all_no`, `length`, `status`, `toc_url`, `new_arrivals_date`
 - `-i`/`--ignore-all`: 引数なし時の全更新を無効化
+- ハーメルンなど `require_body: true` のサイトは、移行後の初回更新で旧版の保存本文を確認し、掲載日に変更がなくても空の話・目次から抜けていた話を再取得する。強制再ダウンロードは不要。
 - 標準入力からのターゲット読み取りに対応。Ruby版同様 `narou tag ... | narou u` や `narou l -t "foo bar" | narou u` のようなパイプ入力を解決
 - ターゲット解決: Ruby版 `tagname_to_ids`/`Downloader.get_data_by_target` 相当に合わせ、ID、URL、Nコード、タイトル、`.narou/alias.yaml` 別名、通常タグ名、`tag:NAME`、`^tag:NAME` を解決
 - 既存小説更新時は Ruby版同様に DB の `toc_url` から `ncode` などのURLキャプチャを復元し、登録済みの `sitename` / `file_title` を保存先として維持する。サイト定義の `append_title_to_folder_name` やサイト名が変わっても既存フォルダへ保存し、旧目次を使って話数減少を判定する。通常更新による旧フォルダの自動削除は行わず、個別設定・置換規則・EPUB を保持する（明示的な更新で本文・目次を変更する挙動は維持）
@@ -344,6 +352,7 @@ SQLite 管理データベースの保守。**0.4.0 既定は YAML 管理のま�
 | `export-yaml --in-place` | 同じ内容を実位置へ復元してから `storage-backend` を `yaml` に戻す。読み取り・CRC・保存・S3 取得が失敗した場合は SQLite のまま維持。共有 global_setting は通常のファイル管理を維持 |
 | `vacuum` | 滞留ステージ・孤立オブジェクト・残骸を回収し、`VACUUM` と WAL トランケートで容量回収 |
 | `repair-freeze [--dry-run]` | 旧ビルドが残した `freeze.yaml.imported-*` を全て合算し、保存済みの凍結状態に無い ID を凍結へ戻す（和集合のみで、解除はしない）。`--dry-run` は復旧予定の表示のみ。取り込んだファイルは削除しない |
+| `repair-sections [target...] [--dry-run]` | 変換を止める `section generation changed during conversion` の原因になる本文/TOC 世代不整合を検査し、残っている本文候補から安全なものを canonical な `本文/<話数> <題名>.yaml` へそろえる。target は ID / URL / タイトル / Nコード / alias。省略時はバーチャル小説を除く全作品を検査する。世代が一致・近接する候補を優先し、本文が同じなら挿絵参照を残す候補を選ぶ。内容の異なる候補が競合する場合は推測せず保留する。外した重複本文は `本文/cache/<日時>.repair/` へ退避し、TOC の取得世代は採用した本文へ合わせる。`--dry-run` は書き込みフェンスを取らない読み取り検査のみ。`export` も対象作品に不整合を見つけたときは書き出し前にこのコマンドを案内する（書き出し自体は損傷ライブラリの救出用に継続する） |
 
 **復帰失敗時のデータ保全**: インプレース書き出しの管理ファイルは、保存前に SQLite へ SHA-256 指紋を記録し、原子的に置換する。`narou-compat=false` では、失敗後に残った未編集の書き出しファイルを次回起動で再取り込みせず、その後に正常保存した SQLite の状態・作品レコードを維持する。ユーザーが編集して指紋が変わった旧形式ファイルの取り込みと、`narou-compat=true` のファイル優先は維持する。
 既存の書き出しファイルと次に公開する内容の指紋を最大 2 件保持し、再試行が保存直前で停止しても前の残骸を再取り込みしない。指紋更新と公開は同じファイルロック内で行う。`--out` が実管理ディレクトリ `.narou` を指す場合も同じ保護を適用する。
@@ -411,8 +420,9 @@ narou author remove 1
 | `export <target>... [-o FILE]` | 作品を ZIP へ書き出す。target は ID / URL / タイトル / Nコード / alias。省略時は `narou-export-<日時>.zip` |
 | `import <FILE> [--overwrite\|--skip]` | ZIP を取り込む。既定は既存作品をスキップ。`--overwrite` で置換 |
 
-- ZIP: `manifest.json` + `novels/<index>/...`。作品メタデータ（`toc_url` / title / author / sitename / domain / tags / novel_type / ncode）と各ファイルのサイズ・SHA-256 を manifest に記録する。
-- ZIP 形式は `2` (通常作品の旧形式 `1` も読み取り可)。バーチャル小説だけの指定でもメンバーを重複なく先に格納し、親の `virtual_members` に作品 URL を結合順で記録する。親には自身の変換設定・置換規則・明示的な表紙だけを同梱し、本文を複製しない。
+- ZIP: `manifest.json` + 通常ファイルの `novels/<index>/...` + 挿絵の共有ブロブ `blobs/<sha256>`。作品メタデータ（`toc_url` / title / author / sitename / domain / tags / novel_type / ncode）と各ファイルのサイズ・SHA-256 を manifest に記録する。
+- ZIP 形式は `3`（旧形式 `1` / `2` も読み取り可）。`挿絵/*` は内容 SHA-256 ごとに `blobs/<sha256>` へ 1 回だけ書き、各作品のファイルは manifest の `blob` から参照する。複数の小説が同じ挿絵を使っていても ZIP 上の実体は 1 つで、取り込み時は作品ごとの `挿絵/<名前>` へ復元される。
+- バーチャル小説だけの指定でもメンバーを重複なく先に格納し、親の `virtual_members` に作品 URL を結合順で記録する。親には自身の変換設定・置換規則・明示的な表紙だけを同梱し、本文を複製しない。
 - 取り込みは通常作品を復元してから取り込み先 ID で親を登録する。既存メンバーのスキップ・親の再取り込み・構成順の上書きに対応し、メンバー失敗時は親を公開しない。親の永続識別 URL はライブラリ ID と分離し、取り込み先の `vs_<ID>` と内部タグを再生成する。Native で正規の作品 ID `0` が割り当てられたメンバーも扱う。
 - CLI の Native 書き出しは専用の一時ディレクトリへ完全な保存内容を取得する。SQLite のミラー無効時も raw・履歴・生成物・利用者ファイルを含め、S3 の挿絵も同梱する。実行中の変換先へ一時復元せず、その生成物を後片付けで削除しない。
 - Native は旧データのエスケープ済みフォルダ名も既存の保存先として解決する。全角の `：` / `＜` / `＞` や末尾の `．` などを含む既存データを、DB・フォルダ名の書き換えや作品の読み飛ばしなしで書き出せる。本文・設定の読み書きも同じ既存フォルダを参照し、別の正規名フォルダを作らない。両方が存在する場合は正規名を優先し、自動的に内容を統合しない。
@@ -423,6 +433,7 @@ narou author remove 1
 - Web の既定 `runtime` は raw・履歴・確認済みの派生物を snapshot・本文通信の前に除外し、本文・目次・設定・挿絵・未知の利用者ファイルを保持する。catalog の除外件数・用途は開始前に表示する。`complete` は保存先が対応する保守データも対象にし、Worker は raw を新規保存しない。
 - Web は `/api/transfer/v2` の session / チャンク API へ切り替え中。session と操作の永続 ACK で再送・再開を扱い、公開済み作品をキャンセルで巻き戻さず、未公開分を回収する。既存の Web 認証ミドルウェア配下で動作する。
 - 一時停止・再開・破棄は同じ操作IDで永続receiptを再送できる。確定したrevision競合だけを再照合し、423や通信断では元のfingerprintを維持する。試行上限後も未確定操作を保持し、未完了を成功表示しない。DELETEの操作IDはqueryまたは専用ヘッダで渡す。
+- S3 への取り込みでは、ファイル一覧や各ファイルの受信後、保存先での確定を待ってから次へ進む。確定待ちで一時停止した場合も、同じ ZIP で再開すると受信済みの部分を再送せずに確定を続ける。
 - NativeでSQLiteを選択済みなのに管理DBを開けない場合、転送capabilitiesはSQLiteのまま利用不可と理由を返し、永続変更を拒否する。転送を黙ってYAML管理へ切り替えない。
 - Web v2 の終端回収は元の owner / epoch で stage を abort してから進め、24時間の lease 期限を待ち続けない。仮想小説のメンバーは、保存済みの投影内 URL 索引で解決し、消失・所属競合は公開前の plan 競合として扱う。
 - Web v2 の計画表示は題名の先頭200文字を使い、公開時は題名全体を保持する。閉鎖後の取消・回復では公開用メタデータを読み直さず、永続化済みの公開ID・owner・epochで巻き戻す。巻き戻し完了時に `rolled_back` の receipt と失敗理由（ある場合）を `/plan` に残し、計画上の新規・上書きを成功と数えない。元の所有権・確定印の検証は維持する。
@@ -516,6 +527,14 @@ Native の連続取得では `NAROU_RS_BROWSER_TOKEN=1` を指定すると、検
 Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) を優先し、その資格情報が secret に入っていれば narou の Bearer トークンは求めない。Access を設定していない Worker では Bearer トークンを要求する。
 
 ---
+
+### `epub-order` — EPUB の話順（Rust 拡張）
+
+話順が実際に変わると、掲載順に戻した場合も含め、対象作品の更新日 (`last_update`) だけを保存日時に更新する。最新話掲載日 (`general_lastup`) は変更しない。バーチャル小説は親作品だけを更新する。同じ並びの再保存では日時を変更しない。
+
+`narou epub-order 12` で現在の並びと元の目次番号を確認し、`narou epub-order 12 3,1,2` のように元の番号を全話分、重複なく指定する。バーチャル小説も `narou epub-order vs_7 1,3,2,4` のようにメンバーをまたいで指定できる。
+
+変更は次回の EPUB 生成から反映する。既存のファイルは `narou convert 12` などで再生成する。元の目次や更新順は変更しない。新着は末尾に加わる。`narou epub-order 12 --reset` で現在の目次順（バーチャル小説は現在のメンバー順）に戻す。
 
 ### 4. `convert` — 🟡 部分
 
@@ -948,6 +967,9 @@ narou setting name         # 読み取り
 - queue worker が `.narou/queue.yaml` 永続キューを読み書きし、download / update / auto_update / convert / send / backup / mail の queued job を別プロセスまたは worker 内処理で実行する。Ruby版同様 `pending` / `running` を分けて保持し、legacy `cmd` / `args` / `meta` / `status` / `created_at` / `started_at` を維持したまま復元できる。`concurrency` 有効時は外部通信あり(download/update/auto_update)とその他(convert/send/backup/mail)を別 lane で並列実行し、無効時は全 job を投入順に逐次実行する
 - 外部 API v2 は通常の取得・更新キューを利用する。`POST /api/v2/jobs` は `kind: download|update`・対象の配列（1〜100 件）・任意の `force` を受け付け、対象ごとの投入結果とジョブ ID を返す。`GET /api/v2/jobs/{id}` は共通状態・進捗・失敗理由・作品 ID と新着話を返す。v1 の読み取りと `/api/read/v1` は変更しない。
 - Workers の更新は上記 `update` 節の取得専用4レーンを使う。`GET /api/jobs/{id}` の任意の診断項目 `site_key`・`normalized_target`・`waiting_reason`・`acquisition_lane` で、同系列待ち・空き枠待ち・配信待ち・容量待ちを区別できる。配信トークンは返さない。
+- Workers では時間のかかる目次の取得をページ単位で再開する。先頭ページは再確認し、同じジョブ・ログイン・サイト定義の解析済みページだけを再利用する。再開しても目次・本文・挿絵が進まない場合は、無制限に同じ作品を実行せず、通常の再試行設定に従う。容量待ちは再試行回数に含めない。変換の順番待ちは先行する変換の実行中に配信消失として数えない。
+- Workers で新規取得が中止されたとき、後片付けは削除待ちの作品だけを対象にする。通常作品の件数によって同じ作品の再取得が長時間待たされることはない。保存先に所有者不明のデータが残っている場合は上書きしない。
+- Workers の `convert.keep-txt=false`（既定）では、変換済みテキストを残さないため、取得後の不要な自動変換を省略する。手動の変換は実行でき、EPUB は従来どおりダウンロード時に生成する。
 - Workers の未実行の取得予約は、待機ジョブの取消・キュークリアと同じ D1 batch で解放する。旧配信が失われていても後続の同系列を止めず、実行中・中止処理中の所有権は物理処理が戻るまで保持する。
 - 一時的なネットワーク失敗で夜間更新全体が止まらないよう、queue worker は失敗した job を `JobOutcome::Failed` 時に判定し、`retry_count < max_retries` かつ恒久失敗 (detail に "not found" / "invalid argument" / "no such file" / "permanent failure" / "永久失敗" / "恒久失敗" を含む) でなければ `available_at` 付きで `active_pending` へ自動再投入する。`available_at` 経過後の job だけが `pop` 系で取り出されるためスリープを挟まない。Web UI には `queue_retry` イベントを、追加試行なしで `failed` へ落ちた場合は従来どおり `queue_failed` イベントを通知する
 - Web UI は初期表示でキューの件数と復元案内だけを取得する。キュー詳細はモーダルを開いたときに取得し、開いている間だけキューイベント・定期更新で再取得する
@@ -981,7 +1003,7 @@ narou setting name         # 読み取り
 - local `update.auto-schedule.enable` / `update.auto-schedule` が有効なら、Ruby版同様に時刻指定で自動アップデートを Web queue に投入する。設定保存時は Ruby版同様に scheduler を stop/start し、サーバ再起動なしで変更を反映する
 - 自動アップデートは `--gl narou` → `modified` タグ対象 → その他小説の順に child `update` を実行し、child stdout/stderr と Web 用構造化進捗を Web UI コンソールへ中継する。実行中 phase の child PID は通常 job と同じ中止処理へ登録する。各 phase 後に Web サーバ側 DB を再読み込みして `modified` タグ検出漏れを防ぐ。`server_setting.current_sort` は Ruby互換に `column` 数値/数値文字列の両方を受理し、対応する `--sort-by` へ引き継ぐ。`last_check_date` も Ruby版同様に自動アップデート/modified 更新の sort key として使える。Web UI からの「全更新」も Ruby版同様に明示的な update-all 扱いとなり、開始メッセージと実際の update 対象順の両方で現在の一覧ソート順を使う。手動の `最新話掲載日確認 + modified 更新` も Ruby版同様に 1 つの `update_general_lastup` job 内で `--gl` と `tag:modified` を直列実行し、queue 詳細ラベルは `update_general_lastup` / `update_by_tag` の legacy cmd をそのまま表示する。Web UI の選択更新/convert/削除は current sort の snapshot を request に添えて server 側でも並べ直し、選択順ではなく現在の一覧ソート順で処理する。Web UI の modified / update_by_tag 系更新は、CLI `update --sort-by` が対応している列 (`id` / `last_update` / `title` / `author` / `general_lastup` / `last_check_date`) では現在の一覧ソート順を引き継ぐ
 - Web queue の restore/clear API は Ruby互換に、running 中の仕事を消さずに pending/復元待ちだけを消去し、復元フラグは restore 成功後にだけ下ろす。`reorder_pending_tasks` は失敗時に success=false を返し、`taginfo.json` は選択 ID ごとのタグ出現数 (`count`) と全体件数 (`total_count`) を返す selection-aware backend になっている
-- Web UI の一覧検索は既存のタイトル・作者・サイト・タグ・状態に加え、URL、N コード、小説 ID（整数）にも対応する。貼り付けた `https://` / `http://` URL は `https:` のフィールド指定として誤認せず全文を検索する。一覧は `/api/list?all=true` を取得してクライアント側で絞り込むため、判定 (`src/web/assets/js/ui/render.js`) はサーバ側 `search[value]` と同一規則（`toc_url` の部分一致（末尾 `/` は無視）、`ncode` の部分一致または `toc_url` 最終セグメントとの一致、レコード ID の一致）を持たせ、`/api/list` は `ncode` を返す。コンソール拡大時は右側にまだ出力がなくても左右両ペインの高さを揃える。
+- Web UI の一覧検索は既存のタイトル・作者・サイト・タグ・状態に加え、URL、N コード、小説 ID（整数）にも対応する。貼り付けた `https://` / `http://` URL は `https:` のフィールド指定として誤認せず全文を検索する。一覧は `/api/list?all=true` を取得してクライアント側で絞り込むため、判定 (`src/web/assets/js/ui/render.js`) はサーバ側 `search[value]` と同一規則（`toc_url` の部分一致（末尾 `/` は無視）、`ncode` の部分一致または `toc_url` 最終セグメントとの一致、レコード ID の一致）を持たせ、`/api/list` は `ncode` を返す。バーチャル小説の行は自身の各列に加え、所属メンバーの `ncode` 部分一致でも一致する（`/api/list` は仮想行に `virtual_member_ncodes` を返し、Native / Workers のサーバ側検索も同じ規則で絞り込む）。コンソール拡大時は右側にまだ出力がなくても左右両ペインの高さを揃える。
 - 一覧の「リンク」は HTTP(S) の `original_url` だけを優先し、ID・Nコード・別名などが旧データに保存されていても `toc_url` へフォールバックする。ID 指定の更新では正しいページ URL を上書きしない（issue #33、再ダウンロード不要）。
 - Web UI からのサーバ再起動では replacement process に `--no-browser` を付与し、hidden 起動中は `--hide-console` も維持したまま再起動待機ページから同じタブで元ページへ戻る
 - systemd の `.service` 配下で Web UI から本体更新するときは、通常の `setsid` 子プロセスではなく `systemd-run` の別 transient service に既存 updater を起動させる。本体の終了後に旧 updater が zip を適用したら、元の systemd service を `systemctl restart`（user service は `--user`）で再起動する。`Restart=always` / `KillMode=control-group` による updater 強制終了を回避する。引き渡し失敗時は API も success=false とし、本体を終了しない。
