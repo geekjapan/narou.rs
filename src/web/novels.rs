@@ -171,15 +171,22 @@ async fn api_list_inner(
     } else {
         LibrarySortOrder::Ascending
     };
-    let (hidden, exclude_ids) = tokio::task::spawn_blocking(|| {
+    let (hidden, members, exclude_ids) = tokio::task::spawn_blocking(|| {
         let hidden = crate::native::hidden::load().unwrap_or_default();
-        let exclude_ids: Vec<i64> = crate::native::virtual_novel::load()
-            .map(|members| members.all_member_ids().into_iter().collect())
-            .unwrap_or_default();
-        (hidden, exclude_ids)
+        let members = crate::native::virtual_novel::load().unwrap_or_default();
+        let exclude_ids: Vec<i64> = members.all_member_ids().into_iter().collect();
+        (hidden, members, exclude_ids)
     })
     .await
     .map_err(|error| map_application_error(ApplicationError::Platform(error.to_string())))?;
+    let virtual_member_ncodes = state
+        .services
+        .library
+        .virtual_member_ncodes(&members)
+        .await
+        .map_err(map_application_error)?;
+    let request_member_ncodes = (!virtual_member_ncodes.is_empty())
+        .then(|| virtual_member_ncodes.clone());
     let mut reads = state.services.content.read_scope("native-library-list");
     let result = async {
     let page = state
@@ -194,6 +201,7 @@ async fn api_list_inner(
             hidden: Some(hidden),
             include_hidden: params.show_hidden.unwrap_or(false),
             exclude_ids,
+            virtual_member_ncodes: request_member_ncodes,
             attribute_tags_enabled: crate::application::attribute_tags::enabled(&state.services.settings).await,
         })
         .await
@@ -222,6 +230,10 @@ async fn api_list_inner(
             toc_url: record.toc_url,
             ncode: record.ncode,
             general_all_no: record.general_all_no,
+            virtual_member_ncodes: virtual_member_ncodes
+                .get(&record.id)
+                .cloned()
+                .unwrap_or_default(),
         })
         .collect();
 
@@ -466,6 +478,33 @@ pub async fn download_ebook(
         .map(|d| d.ebook_file_ext())
         .unwrap_or(".epub");
 
+    // A novel whose EPUB order was ever saved (custom or reset) may hold a
+    // stored ebook built under a different arrangement; nothing on the stored
+    // file says which order produced it. lite rebuilds on demand like virtual
+    // books do. Non-EPUB device outputs and non-lite builds cannot rebuild,
+    // so they keep serving the last produced file.
+    #[cfg(feature = "lite")]
+    let saved_order_exists = {
+        let prefix = crate::platform::ObjectPrefix::from(keys.prefix().clone());
+        let mut lease = reads
+            .lease_for(&prefix)
+            .await
+            .map_err(|error| map_application_error(ApplicationError::platform(error)))?;
+        crate::application::epub_order::load(&mut lease, &keys)
+            .await
+            .map_err(|error| map_application_error(ApplicationError::platform(error)))?
+            .is_some()
+    };
+
+    #[cfg(feature = "lite")]
+    if saved_order_exists && ext == ".epub" {
+        let context = crate::application::messages::MessageContext::new(
+            state.push_server.clone(), crate::compat::load_local_setting_bool("webui.debug-mode"),
+        );
+        let (bytes, filename) = context.scope(generate_epub_on_demand(&mut reads, id, &record, &novel_dir)).await?;
+        return serve_epub_bytes(bytes, &filename);
+    }
+
     let candidates = crate::mail::ebook_file_candidates(&mut reads, &record, ext)
         .await
         .map_err(|error| map_application_error(ApplicationError::platform(error)))?;
@@ -477,16 +516,35 @@ pub async fn download_ebook(
             .map(|(name, _)| novel_dir.join(name))
     };
 
-    let existing = match find_existing(&candidates) {
-        Some(path) => Some(path),
-        None if ext != ".epub" => {
+    // A stored EPUB is never served once an order was saved under lite, so
+    // the fallback listing is skipped there too.
+    #[cfg(feature = "lite")]
+    let want_epub_fallback = !saved_order_exists;
+    #[cfg(not(feature = "lite"))]
+    let want_epub_fallback = true;
+
+    let same_ext = find_existing(&candidates);
+    let epub_fallback = match &same_ext {
+        Some(_) => None,
+        None if ext != ".epub" && want_epub_fallback => {
             let epubs = crate::mail::ebook_file_candidates(&mut reads, &record, ".epub")
                 .await
                 .map_err(|error| map_application_error(ApplicationError::platform(error)))?;
             find_existing(&epubs)
         }
-        None => None,
+        _ => None,
     };
+
+    // With a saved order, a non-EPUB device output (mobi/zip/txt) is the only
+    // file we cannot rebuild, so it still serves; a stored EPUB never does.
+    #[cfg(feature = "lite")]
+    let existing = if saved_order_exists {
+        same_ext.filter(|_| ext != ".epub")
+    } else {
+        same_ext.or(epub_fallback)
+    };
+    #[cfg(not(feature = "lite"))]
+    let existing = same_ext.or(epub_fallback);
 
     #[cfg(feature = "lite")]
     let file_path = match existing {
@@ -646,6 +704,31 @@ pub(crate) async fn serve_epub(
         let generated = generate_virtual_epub(scope, record.clone()).await?;
         return Ok(as_epub_response(serve_epub_file(scope, &keys, &generated).await?));
     }
+    // A novel whose EPUB order was ever saved may hold a stored EPUB built
+    // under a different arrangement; nothing on the file says which order
+    // produced it. lite rebuilds on demand like virtual books do; a non-lite
+    // build has nothing else to serve, so it keeps the last produced file.
+    #[cfg(feature = "lite")]
+    {
+        let prefix = crate::platform::ObjectPrefix::from(keys.prefix().clone());
+        let mut lease = scope
+            .lease_for(&prefix)
+            .await
+            .map_err(|error| map_application_error(ApplicationError::platform(error)))?;
+        let ordered = crate::application::epub_order::load(&mut lease, &keys)
+            .await
+            .map_err(|error| map_application_error(ApplicationError::platform(error)))?
+            .is_some();
+        if ordered {
+            let context = crate::application::messages::MessageContext::new(
+                state.push_server.clone(),
+                crate::compat::load_local_setting_bool("webui.debug-mode"),
+            );
+            let (bytes, filename) =
+                context.scope(generate_epub_on_demand(scope, id, record, novel_dir)).await?;
+            return Ok(as_epub_response(serve_epub_bytes(bytes, &filename)?));
+        }
+    }
     let candidates = crate::mail::ebook_file_candidates(scope, record, ".epub")
         .await
         .map_err(|error| map_application_error(ApplicationError::platform(error)))?;
@@ -673,6 +756,15 @@ pub(crate) async fn serve_epub(
 /// Build an EPUB from the converted 青空文庫 text at request time
 /// (`lite` feature). Reads the same output txt the CLI converter writes and
 /// resolves illustrations from the novel's `挿絵/` directory.
+#[cfg(all(test, feature = "lite"))]
+type EpubSnapshotHook = Box<dyn FnOnce(&mut crate::application::novel_access::NovelReadLease) + Send>;
+
+/// Test-only interception point after the coherent private snapshot is
+/// complete and before CPU-only rendering starts. Keyed by namespace so
+/// concurrently running on-demand tests never consume each other's hook.
+#[cfg(all(test, feature = "lite"))]
+static AFTER_EPUB_SNAPSHOT: std::sync::Mutex<Option<(String, EpubSnapshotHook)>> = std::sync::Mutex::new(None);
+
 #[cfg(feature = "lite")]
 async fn generate_epub_on_demand(
     scope: &mut crate::application::novel_access::NovelReadScope,
@@ -704,17 +796,23 @@ async fn generate_epub_on_demand(
                 id, &record.title, &record.author, directory,
             )?;
             let toc: crate::downloader::TocFile = serde_yaml::from_slice(&std::fs::read(directory.join("toc.yaml"))?)?;
-            let toc = crate::downloader::TocObject {
+            let mut toc = crate::downloader::TocObject {
                 title: toc.title, author: toc.author, toc_url: toc.toc_url, story: toc.story,
                 subtitles: toc.subtitles, novel_type: toc.novel_type,
             };
+            // A novel whose EPUB order was ever saved (custom or reset) may
+            // hold stored text built under a different arrangement, and the
+            // stored text never carries a custom order at all — it stays in
+            // source order. Either way it cannot produce this EPUB, so the
+            // text is re-rendered from sections whenever a sidecar exists.
+            let saved_order = crate::application::epub_order::from_snapshot(directory)?;
             let filename = crate::converter::output::epub_output_filename(
                 &settings, &toc, Some(&record), &crate::converter::output::local_output_naming_env(),
             );
             let text_path = crate::converter::output::create_output_text_path(&settings, id, directory, &toc, Some(&record));
             let relative = text_path.strip_prefix(directory).map_err(|_| NarouError::Conversion("ebook text escaped its private workspace".into()))?;
             let mut cached = None;
-            if crate::converter::keep_converted_text_file() {
+            if saved_order.is_none() && crate::converter::keep_converted_text_file() {
                 let relative = relative.to_str().ok_or_else(|| NarouError::Conversion("ebook filename is not UTF-8".into()))?.replace('\\', "/");
                 crate::native::materialization::block_on(crate::native::materialization::copy_asset(&objects, &mut lease, &keys.prefix().join(&relative)?, &text_path, None))?;
                 if !text_path.is_file() && matches!(stores.primary.as_ref(), crate::native::object_store::NativeStore::Sqlite(_)) {
@@ -725,11 +823,30 @@ async fn generate_epub_on_demand(
             crate::native::materialization::block_on(snapshot.populate(&objects, &mut lease, render, None, crate::native::materialization::ConversionInputSelection {
                 illustrations: settings.enable_illust, cover: settings.enable_illust,
             }))?;
+            // The private snapshot is complete and already checked against the
+            // source content revision inside populate(). Everything below is
+            // CPU-only work on that snapshot (possibly >30s for a large
+            // imported novel). Do not validate/renew the read lease afterwards:
+            // its idle TTL can legitimately lapse during rendering/EPUB assembly
+            // and turning that into novel_lease_expired would fail a response
+            // whose source bytes were captured coherently.
+            #[cfg(test)]
+            {
+                let mut slot = AFTER_EPUB_SNAPSHOT.lock().expect("epub snapshot hook lock");
+                if slot.as_ref().is_some_and(|(prefix, _)| prefix == lease.prefix().as_ref()) {
+                    let (_, hook) = slot.take().expect("matched epub snapshot hook");
+                    drop(slot);
+                    hook(&mut lease);
+                }
+            }
             if !text_path.is_file() {
                 let bytes = match cached.filter(|bytes| !bytes.is_empty()) {
                     Some(bytes) => bytes,
                     None => {
-                        let sections = crate::converter::load_sections_from_dir(directory, &toc.subtitles)?;
+                        let mut sections = crate::converter::load_sections_from_dir(directory, &toc.subtitles)?;
+                        if let Some(order) = saved_order.as_ref().filter(|order| order.is_custom()) {
+                            crate::converter::order_sections_for_epub(order, id, &mut toc, &mut sections);
+                        }
                         let capabilities = crate::native::converter::private_capabilities(directory)?;
                         let mut converter = match crate::converter::user_converter::UserConverter::load_with_title(directory, &settings.title_for_output(&record.title)) {
                             Some(user) => crate::converter::NovelConverter::with_user_converter_and_capabilities(settings.clone(), user, capabilities),
@@ -741,7 +858,6 @@ async fn generate_epub_on_demand(
                 };
                 std::fs::write(&text_path, bytes)?;
             }
-            crate::native::materialization::block_on(lease.validate())?;
             let use_dakuten = crate::epub_lite::text_has_dakuten_marker(&std::fs::read_to_string(&text_path)?);
             let options = crate::epub_lite::EpubBuildOptions::from_settings(crate::epub_lite::EpubSettingsInput {
                 title: &record.title, author: &record.author, settings: &settings,
@@ -758,7 +874,6 @@ async fn generate_epub_on_demand(
             let book = crate::epub_lite::build_book(&text_path, &options)?;
             let mut bytes = Vec::new();
             crate::epub_lite::stream_epub(&book.book, &mut bytes, |path| book.resolve(path))?;
-            crate::native::materialization::block_on(lease.validate())?;
             Ok((bytes, filename))
         };
         let result = match message_context { Some(context) => context.run(build), None => build() };
@@ -823,6 +938,7 @@ mod tests {
             ncode: Some("n1234ab".to_string()),
             display_url: "https://example.com".to_string(),
             general_all_no: Some(99),
+            virtual_member_ncodes: Vec::new(),
         };
 
         let value = serde_json::to_value(item).unwrap();
@@ -922,6 +1038,54 @@ mod tests {
         assert!(!dir.join("novel.txt").exists());
         assert!(!std::fs::read_dir(&dir).unwrap().any(|entry|
             entry.unwrap().path().extension().is_some_and(|extension| extension == "txt")));
+    }
+
+    #[cfg(feature = "lite")]
+    #[test]
+    fn on_demand_epub_survives_reader_lease_expiry_during_local_build() {
+        let temp = tempfile::tempdir().unwrap();
+        let _cwd = crate::test_support::set_current_dir_for_test(temp.path());
+        let _legacy = crate::test_support::legacy_yaml_guard();
+        let _database = DatabaseRestore(crate::db::DATABASE.lock().take());
+        std::fs::create_dir(temp.path().join(".narou")).unwrap();
+        std::fs::write(temp.path().join(".narou/local_setting.yaml"), "convert.keep-txt: false\n").unwrap();
+        let record: crate::db::NovelRecord = serde_yaml::from_str(
+            "id: 990010\ntitle: 取り込み作品\nauthor: author\nfile_title: fixture\nsitename: audit\ntoc_url: https://example.com/story\nnovel_type: 2\nlast_update: 2026-01-01T00:00:00Z\n",
+        ).unwrap();
+        crate::db::init_database().unwrap();
+        let (record, _write) = crate::native::materialization::create_test_record(record).unwrap();
+        let dir = temp.path().join("小説データ/audit/fixture");
+        std::fs::create_dir_all(dir.join("本文")).unwrap();
+        std::fs::write(
+            dir.join("toc.yaml"),
+            "title: 取り込み作品\nauthor: author\ntoc_url: https://example.com/story\nnovel_type: 2\nsubtitles:\n- index: '1'\n  href: '1'\n  subtitle: 第一話\n  file_subtitle: 第一話\n  subdate: ''\n",
+        ).unwrap();
+        std::fs::write(
+            dir.join("本文/1 第一話.yaml"),
+            "index: '1'\nhref: '1'\nsubtitle: 第一話\nfile_subtitle: 第一話\nsubdate: ''\nelement:\n  data_type: html\n  body: '<p>本文です。</p>'\n",
+        ).unwrap();
+        let objects = crate::native::materialization::read_store(temp.path()).unwrap();
+        let mut reads = crate::application::novel_access::NovelReadScope::new(&objects, "epub-expiry-test");
+
+        // Simulate the durable 30s TTL lapsing/pruning the reader row while
+        // the local render + EPUB assembly runs. The source snapshot is
+        // already complete and revision-checked, so generation must succeed.
+        let hook_objects = objects.clone();
+        let hook_prefix = crate::platform::NovelObjectKeys::new(
+            &record.sitename, &record.file_title, record.use_subdirectory,
+        ).unwrap().prefix().as_ref().to_owned();
+        *super::AFTER_EPUB_SNAPSHOT.lock().unwrap() = Some((hook_prefix, Box::new(move |lease| {
+            let fence = hook_objects.access_fence().expect("native access fence");
+            let prefix = lease.prefix().clone();
+            let token = lease.lease().clone();
+            crate::native::materialization::block_on(fence.release_reader(&prefix, &token)).unwrap();
+        })));
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let result = runtime.block_on(super::generate_epub_on_demand(&mut reads, record.id, &record, &dir));
+        runtime.block_on(reads.release_all()).unwrap();
+        let (bytes, filename) = result.expect("reader lease expiry after the snapshot must not fail EPUB generation");
+        assert!(bytes.starts_with(b"PK\x03\x04"), "generated EPUB must be a ZIP: {filename}");
     }
 
     #[cfg(feature = "lite")]

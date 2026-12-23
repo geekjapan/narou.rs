@@ -451,6 +451,32 @@ struct GcDbRow {
     target: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct JournalValueRow {
+    key: String,
+    value: String,
+}
+
+// D1 accepts a batch as one round trip and each statement may bind at most
+// 100 parameters. Very large batches still make the control payload harder to
+// retry and inspect, so rows (not individual statements) remain bounded; each
+// multi-row INSERT below stays below the parameter cap.
+const D1_BATCH_ROWS: usize = 120;
+const FILE_ROW_COLUMNS: usize = 15;
+const JOURNAL_ROW_COLUMNS: usize = 4;
+const FILE_ROWS_PER_STATEMENT: usize = 100 / FILE_ROW_COLUMNS;
+const JOURNAL_ROWS_PER_STATEMENT: usize = 100 / JOURNAL_ROW_COLUMNS;
+const JOURNAL_KEYS_PER_QUERY: usize = 98; // plus session_id/publication_id = 100
+
+fn row_placeholders(rows: usize, columns: usize) -> String {
+    let row = format!("({})", placeholders(columns));
+    vec![row; rows].join(",")
+}
+
+fn placeholders(count: usize) -> String {
+    vec!["?"; count].join(",")
+}
+
 /// A queued GC target (returned by [`TransferJournal::due_gc`]).
 #[derive(Debug)]
 pub struct GcTask {
@@ -466,12 +492,24 @@ pub struct GcTask {
 pub struct D1TransferJournal {
     db: DbHandle,
     request_owner: String,
-    claimed: parking_lot::Mutex<std::collections::HashSet<String>>,
+    // session -> unix time of the last successful lease claim/renewal. Lease
+    // renewal is itself a D1 round trip; renewal every 10 seconds is already
+    // the transfer pipeline's long-running operation contract, and a D1 batch
+    // is platform-capped well below the 60 second lease lifetime.
+    claimed: parking_lot::Mutex<std::collections::HashMap<String, i64>>,
 }
 
 impl D1TransferJournal {
     pub fn new(db: DbHandle) -> Self {
-        Self { db: db.primary_view(), request_owner: crate::content_store::nonce().expect("Worker Web Crypto is required"), claimed: parking_lot::Mutex::new(std::collections::HashSet::new()) }
+        Self { db: db.primary_view(), request_owner: crate::content_store::nonce().expect("Worker Web Crypto is required"), claimed: parking_lot::Mutex::new(std::collections::HashMap::new()) }
+    }
+
+    fn mark_claimed(&self, session: &narou_rs::application::transfer::SessionId) {
+        self.claimed.lock().insert(session.0.clone(), chrono::Utc::now().timestamp());
+    }
+
+    fn lease_is_fresh(&self, session: &narou_rs::application::transfer::SessionId) -> bool {
+        self.claimed.lock().get(&session.0).is_some_and(|renewed| chrono::Utc::now().timestamp() - renewed < 10)
     }
 
     pub fn db(&self) -> &DbHandle {
@@ -487,21 +525,30 @@ impl D1TransferJournal {
     }
 
     pub(crate) async fn ensure_execution(&self,session:&narou_rs::application::transfer::SessionId)->Result<(),TransferError> {
-        let claimed=self.claimed.lock().contains(&session.0);
+        let claimed=self.claimed.lock().contains_key(&session.0);
         let statement=if claimed {
             self.db.prepare("UPDATE transfer_execution_leases SET expires_at=unixepoch()+60 WHERE session_id=? AND owner=? AND expires_at>unixepoch()").bind(&[session.0.as_str().into(),self.request_owner.as_str().into()]).map_err(platform)?
         } else {
             self.db.prepare("INSERT INTO transfer_execution_leases(session_id,owner,operation_id,expires_at) VALUES(?,?,'internal',unixepoch()+60) ON CONFLICT(session_id) DO UPDATE SET owner=excluded.owner,operation_id=excluded.operation_id,expires_at=excluded.expires_at WHERE transfer_execution_leases.expires_at<=unixepoch()").bind(&[session.0.as_str().into(),self.request_owner.as_str().into()]).map_err(platform)?
         };
         let results=self.db.batch(vec![statement,self.execution_guard(session)?]).await.map_err(|_|TransferError::Busy{code:"operation_busy",message:"session invocation lease is unavailable or expired".into()})?;
-        for result in &results {changed(result)?;}self.claimed.lock().insert(session.0.clone());Ok(())
+        for result in &results {changed(result)?;}self.mark_claimed(session);Ok(())
     }
 
     async fn guarded_batch(&self,session:&narou_rs::application::transfer::SessionId,mut statements:Vec<D1PreparedStatement>)->Result<Vec<D1Result>,TransferError>{
-        self.ensure_execution(session).await?;statements.insert(0,self.execution_guard(session)?);let results=self.db.batch(statements).await.map_err(platform)?;for result in &results {changed(result)?;}Ok(results)
+        if !self.lease_is_fresh(session) { self.ensure_execution(session).await?; }
+        statements.insert(0,self.execution_guard(session)?);let results=self.db.batch(statements).await.map_err(platform)?;for result in &results {changed(result)?;}Ok(results)
     }
 
     pub(crate) async fn release_request_leases(&self) -> Result<(),TransferError> {
+        // Every lease this request can hold is recorded by `mark_claimed`:
+        // `ensure_execution` and `begin_operation` are the only acquisition
+        // paths for `transfer_execution_leases`, and both mark the session
+        // claimed only after their batch (lease insert + execution guard)
+        // succeeded. A failed guard means no lease row carries this
+        // request's owner, so an empty claimed map proves there is nothing
+        // to delete and the DELETE round trip can be skipped entirely.
+        if self.claimed.lock().is_empty() { return Ok(()); }
         self.db.prepare("DELETE FROM transfer_execution_leases WHERE owner=?").bind(&[self.request_owner.as_str().into()]).map_err(platform)?.run().await.map_err(platform)?;Ok(())
     }
 
@@ -697,7 +744,7 @@ impl TransferJournal for D1TransferJournal {
             let mut values=session_binds(row);
             values.push(t(row.scope.library_id.clone()));
             values.push(t(row.scope.principal.clone()));
-            let statement=bind(self.db.prepare(&format!(
+            let statement=bind(self.db.prepare(format!(
                 "INSERT INTO transfer_sessions ({SESSION_COLUMNS}) SELECT {} WHERE
                  (SELECT COUNT(*) FROM transfer_sessions WHERE library_id=? AND principal=?
                   AND state NOT IN ('completed','completed_with_errors','released','cancelled','failed','expired')) < 2",
@@ -737,7 +784,7 @@ impl TransferJournal for D1TransferJournal {
             values.push(t(row.session_id.0.clone()));
             values.push(u(expected_revision));
             let statement = bind(
-                self.db.prepare(&format!(
+                self.db.prepare(format!(
                     "UPDATE transfer_sessions SET {SESSION_UPDATE_SETS} WHERE session_id = ? AND revision = ?"
                 )),
                 values,
@@ -828,7 +875,7 @@ impl TransferJournal for D1TransferJournal {
             let states = live_state_set();
             let count = self
                 .db
-                .prepare(&format!(
+                .prepare(format!(
                     "SELECT COUNT(*) AS n FROM transfer_sessions
                      WHERE library_id = ? AND principal = ? AND state IN ({states})"
                 ))
@@ -855,7 +902,7 @@ impl TransferJournal for D1TransferJournal {
             let states = live_state_set();
             let result = self
                 .db
-                .prepare(&format!(
+                .prepare(format!(
                     "SELECT * FROM transfer_sessions
                      WHERE library_id = ? AND principal = ? AND expires_at <= ?
                        AND state IN ({states})
@@ -1026,7 +1073,7 @@ impl TransferJournal for D1TransferJournal {
                 .bind(&[row.session_id.0.as_str().into(),self.request_owner.as_str().into(),row.operation_id.0.as_str().into()]).map_err(platform)?;
             let insert=bind(self.db.prepare("INSERT OR IGNORE INTO transfer_operations(session_id,operation_id,kind,request_fingerprint,if_match_revision,result,completed,created_at) VALUES(?,?,?,?,?,?,?,?)"),vec![t(row.session_id.0.clone()),t(row.operation_id.0.clone()),t(row.kind.clone()),t(row.request_fingerprint.clone()),opt_u(row.if_match_revision),opt_b64(&row.result),i(row.completed as i64),t(rfc3339(row.created_at))])?;
             match self.db.batch(vec![acquire,self.execution_guard(&row.session_id)?,insert]).await {
-                Ok(results)=>{for result in &results{changed(result)?;}self.claimed.lock().insert(row.session_id.0.clone());Ok(changed(&results[2])?>0)},
+                Ok(results)=>{for result in &results{changed(result)?;}self.mark_claimed(&row.session_id);Ok(changed(&results[2])?>0)},
                 Err(_)=>Err(TransferError::Busy{code:"operation_busy",message:"another invocation owns this session operation".into()}),
             }
         })
@@ -1056,13 +1103,33 @@ impl TransferJournal for D1TransferJournal {
     fn put_file<'a>(&'a self, row: &'a FileRow) -> PlatformFuture<'a, Result<(), TransferError>> {
         Box::pin(async move {
             let statement = bind(
-                self.db.prepare(&format!(
+                self.db.prepare(format!(
                     "INSERT OR IGNORE INTO transfer_files ({FILE_COLUMNS}) VALUES ({})",
-                    vec!["?"; 15].join(",")
+                    ["?"; 15].join(",")
                 )),
                 file_binds(row),
             )?;
             changed(&statement.run().await.map_err(platform)?)?;
+            Ok(())
+        })
+    }
+
+    fn put_files<'a>(&'a self, rows: &'a [FileRow]) -> PlatformFuture<'a, Result<(), TransferError>> {
+        Box::pin(async move {
+            for page in rows.chunks(D1_BATCH_ROWS) {
+                let mut statements = Vec::with_capacity(page.len().div_ceil(FILE_ROWS_PER_STATEMENT));
+                for group in page.chunks(FILE_ROWS_PER_STATEMENT) {
+                    let values = group.iter().flat_map(file_binds).collect();
+                    statements.push(bind(
+                        self.db.prepare(format!(
+                            "INSERT OR IGNORE INTO transfer_files ({FILE_COLUMNS}) VALUES {}",
+                            row_placeholders(group.len(), FILE_ROW_COLUMNS)
+                        )),
+                        values,
+                    )?);
+                }
+                if !statements.is_empty() { self.guarded_batch(&rows[0].session_id, statements).await?; }
+            }
             Ok(())
         })
     }
@@ -1128,7 +1195,7 @@ impl TransferJournal for D1TransferJournal {
             let guard=bind(self.db.prepare("INSERT INTO transfer_batch_guard(id) SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM transfer_files WHERE session_id=? AND file_id=? AND state IN ('pending','receiving','failed'))"),vec![t(row.session_id.0.clone()),u32v(row.file_id)])?;
             let count=bind(self.db.prepare("UPDATE transfer_sessions SET confirmed_bytes=confirmed_bytes-(SELECT confirmed_bytes FROM transfer_files WHERE session_id=? AND file_id=?),revision=revision+1,updated_at=?,expires_at=?,ext_json=CASE WHEN ?=4294967295 THEN json_set(ext_json,'$.manifest_confirmed',0) ELSE ext_json END WHERE session_id=?"),vec![t(row.session_id.0.clone()),u32v(row.file_id),t(rfc3339(Utc::now())),t(rfc3339(Utc::now()+chrono::Duration::seconds(24*3600))),u32v(row.file_id),t(row.session_id.0.clone())])?;
             let chunks=bind(self.db.prepare("DELETE FROM transfer_chunks WHERE session_id=? AND file_id=?"),vec![t(row.session_id.0.clone()),u32v(row.file_id)])?;
-            let update=bind(self.db.prepare(&format!("INSERT OR REPLACE INTO transfer_files ({FILE_COLUMNS}) VALUES ({})",vec!["?";15].join(","))),file_binds(row))?;
+            let update=bind(self.db.prepare(format!("INSERT OR REPLACE INTO transfer_files ({FILE_COLUMNS}) VALUES ({})",["?";15].join(","))),file_binds(row))?;
             self.guarded_batch(&row.session_id,vec![guard,count,chunks,update]).await?;Ok(())
         })
     }
@@ -1142,7 +1209,7 @@ impl TransferJournal for D1TransferJournal {
             values.push(t(row.session_id.0.clone()));
             values.push(u32v(row.file_id));
             let statement = bind(
-                self.db.prepare(&format!(
+                self.db.prepare(format!(
                     "UPDATE transfer_files SET {} WHERE session_id = ? AND file_id = ?",
                     "novel_ordinal=?, logical_path=?, role=?, size=?, sha256=?, state=?,
                      confirmed_bytes=?, next_chunk_index=?, confirmed_prefix_sha256=?,
@@ -1262,11 +1329,12 @@ impl TransferJournal for D1TransferJournal {
                 || file.next_chunk_index != chunk.chunk_index.checked_add(1).ok_or_else(|| platform("chunk index overflow"))? {
                 return Err(platform("inconsistent chunk commit"));
             }
-            if let Some(existing) = self.chunk(&chunk.session_id, chunk.file_id, chunk.chunk_index).await? {
-                return if existing == *chunk { Ok(()) } else { Err(TransferError::ChunkConflict {
-                    code: "chunk_conflict", message: "chunk identity already has different bytes".into(),
-                }) };
-            }
+            // No pre-existing-chunk SELECT: `receive_one` already looked the
+            // chunk up (duplicate/conflict) before calling `commit_chunk`,
+            // and the upload execution lease excludes a concurrent writer
+            // for this session. A chunk that appears anyway makes the CAS
+            // insert below fail, and the catch path re-reads and compares it
+            // so identical retries stay idempotent.
             // The first statement elects exactly one offset owner. A failed
             // election aborts the *entire* D1 batch, not just the file UPDATE.
             let insert = bind(self.db.prepare(
@@ -1509,6 +1577,72 @@ impl TransferJournal for D1TransferJournal {
         })
     }
 
+    fn put_journal_entries<'a>(
+        &'a self,
+        session_id: &'a narou_rs::application::transfer::SessionId,
+        publication_id: u32,
+        entries: &'a [(String, Vec<u8>)],
+    ) -> PlatformFuture<'a, Result<(), TransferError>> {
+        Box::pin(async move {
+            if entries.iter().any(|(_, value)| value.len() > 256 * 1024) {
+                return Err(TransferError::ExceedsLimit { code: "metadata_budget", message: "journal record exceeds 256 KiB".into() });
+            }
+            for page in entries.chunks(D1_BATCH_ROWS) {
+                let mut statements = Vec::with_capacity(page.len().div_ceil(JOURNAL_ROWS_PER_STATEMENT));
+                for group in page.chunks(JOURNAL_ROWS_PER_STATEMENT) {
+                    let mut values = Vec::with_capacity(group.len() * JOURNAL_ROW_COLUMNS);
+                    for (key, value) in group {
+                        values.extend([t(session_id.0.clone()), u32v(publication_id), t(key.clone()), b64(value)]);
+                    }
+                    statements.push(bind(
+                        self.db.prepare(format!(
+                            "INSERT OR REPLACE INTO transfer_journal_entries
+                             (session_id, publication_id, key, value) VALUES {}",
+                            row_placeholders(group.len(), JOURNAL_ROW_COLUMNS)
+                        )),
+                        values,
+                    )?);
+                }
+                if !statements.is_empty() { self.guarded_batch(session_id, statements).await?; }
+            }
+            Ok(())
+        })
+    }
+
+    fn journal_entries<'a>(
+        &'a self,
+        session_id: &'a narou_rs::application::transfer::SessionId,
+        publication_id: u32,
+        keys: &'a [String],
+    ) -> PlatformFuture<'a, Result<Vec<Option<Vec<u8>>>, TransferError>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(keys.len());
+            for page in keys.chunks(JOURNAL_KEYS_PER_QUERY) {
+                let mut values = Vec::with_capacity(page.len() + 2);
+                values.push(t(session_id.0.clone()));
+                values.push(u32v(publication_id));
+                values.extend(page.iter().map(|key| t(key.clone())));
+                let rows = bind(
+                    self.db.prepare(format!(
+                        "SELECT key, value FROM transfer_journal_entries
+                         WHERE session_id = ? AND publication_id = ? AND key IN ({})",
+                        placeholders(page.len())
+                    )),
+                    values,
+                )?.all().await.map_err(platform)?.results::<JournalValueRow>().map_err(platform)?;
+                let mut found = std::collections::BTreeMap::new();
+                for row in rows {
+                    let JournalValueRow { key, value } = row;
+                    if found.insert(key, value).is_some() { return Err(platform("journal key read returned multiple rows")); }
+                }
+                for key in page {
+                    out.push(match found.get(key) { Some(value) => Some(b64_decode(value)?), None => None });
+                }
+            }
+            Ok(out)
+        })
+    }
+
 
     fn delete_journal_entries<'a>(
         &'a self,
@@ -1735,7 +1869,7 @@ impl D1TransferJournal {
         let filter = if selected_only { "AND selected = 1" } else { "" };
         let result = self
             .db
-            .prepare(&format!(
+            .prepare(format!(
                 "SELECT * FROM transfer_catalog_entries
                  WHERE session_id = ? {filter}
                    AND (novel_ordinal > ? OR (novel_ordinal = ? AND logical_path > ?))
@@ -1787,4 +1921,3 @@ fn live_state_set() -> String {
         .collect::<Vec<_>>()
         .join(",")
 }
-

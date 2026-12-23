@@ -80,6 +80,7 @@ Native は既存の UI Cookie / Basic 認証、Worker は既存の UI 認証
 | GET / HEAD | `/api/read/v1/novels` | 一覧（`limit=all`、検索・並び順は既存 API と共通、JSON 固定） |
 | GET / HEAD | `/api/read/v1/novels/{id}` | 作品情報（JSON） |
 | GET / HEAD | `/api/read/v1/novels/{id}/epub` | 既存の EPUB 配信・オンデマンド生成 |
+| GET / HEAD | `/api/read/v1/novels/{id}/browser-epub/plan` | ブラウザ EPUB 変換 plan (presigned S3 GET URL 入り。詳細は [browser-epub-api.md](browser-epub-api.md)) |
 | GET / HEAD | `/api/read/v1/favorite-tags` | お気に入りタグ（`success` と `tags`） |
 
 クロスオリジン連携はグローバル設定 `external-api.allowed-origins` が空なら拒否します。
@@ -131,6 +132,7 @@ EPUB の単一範囲 `Range: bytes=0-0` または通常 GET を使います。
 | GET | `/api/v1/novels/{id}/sections` | 全話の本文 |
 | GET | `/api/v1/novels/{id}/sections/{key}` | 1 話の本文 |
 | GET | `/api/v1/novels/{id}/epub` | EPUB (バーチャル小説は結合 EPUB) |
+| GET | `/api/v1/novels/{id}/browser-epub/plan` | ブラウザ EPUB 変換 plan (v2 にも同じパス。仕様は [browser-epub-api.md](browser-epub-api.md)) |
 | GET | `/api/v1/tags` | タグと使用数 |
 | POST | `/api/v1/mcp` | MCP (JSON-RPC 2.0) |
 
@@ -263,6 +265,8 @@ v2 導入前に開始したジョブは、進捗・試行回数・作品ごと�
 | `offset` | 0 以上の開始位置 (既定 0)。`limit=all` と併用でき、末尾以降は空の一覧 |
 | `limit` | 件数上限 (既定 100、上限 10000)。`limit=all` または `limit=0` で無制限 |
 
+EPUB の話順変更も検知する場合は `last_update`（作品の更新日）を参照してください。`general_lastup`（最新話掲載日）は話順変更では変わりません。
+
 ### バーチャル小説の扱い
 
 | `virtual` | 出力 |
@@ -270,6 +274,10 @@ v2 導入前に開始したジョブは、進捗・試行回数・作品ごと�
 | `group` (既定) | バーチャル小説を 1 行にまとめ、メンバーは出さない (Web UI と同じ) |
 | `expand` | メンバーを個別の行として出す (バーチャル小説の行は出さない) |
 | `exclude` | バーチャル小説もメンバーも出さない (どのバーチャル小説にも入っていない元の作品だけ) |
+
+`q` などの自由検索では、バーチャル小説の行は自身の列に加えて構成メンバーの
+`ncode` にも一致します（既定の `group` でもメンバーの `ncode` を指定して
+バーチャル小説を検索できます）。
 
 バーチャル小説の行には `virtual_novel` (構成メンバー) が、メンバー側の行に
 は `virtual_parent_id` が入る。

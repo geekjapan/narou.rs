@@ -23,7 +23,7 @@ async fn copying_into_private_staging_never_moves_or_reinterprets_source_data() 
         let original = ObjectKey::try_new("novels/site/book/本文/1.yaml").unwrap();
         let destination = ObjectKey::try_new(".narou-staging/copy").unwrap();
         ObjectStore::write_small(source.as_ref(), &original, b"saved episode".to_vec()).await.unwrap();
-        let reader = ReaderStores::new(source.clone(), source.clone(), Some(StagingTarget::new(staging.clone(), staging.clone())), None);
+        let reader = ReaderStores::new(source.clone(), source.clone(), Some(StagingTarget::new(staging.clone(), staging.clone())), None, None);
 
         reader.assets().move_or_copy(&original, &destination).await.unwrap();
 
@@ -45,10 +45,17 @@ async fn source_mutations_are_rejected_without_changing_existing_objects() {
     let private = ObjectKey::try_new(".narou-staging/prepared").unwrap();
     ObjectStore::write_small(source.as_ref(), &original, b"original toc".to_vec()).await.unwrap();
     ObjectStore::write_small(source.as_ref(), &sibling, b"original settings".to_vec()).await.unwrap();
-    let reader = ReaderStores::new(source.clone(), source.clone(), Some(StagingTarget::new(staging.clone(), staging.clone())), None);
+    let reader = ReaderStores::new(source.clone(), source.clone(), Some(StagingTarget::new(staging.clone(), staging.clone())), None, None);
     let objects = reader.objects();
     let assets = reader.assets();
     assets.write_stream(&private, stream(b"temporary xhtml")).await.unwrap();
+    // The unwrapped source has no private object. Opening it there would
+    // miss the stage and perform an unnecessary transfer lookup in production.
+    assert_eq!(assets.stat(&private).await.unwrap().unwrap().size, 15);
+    assert_eq!(assets.read_range(&private, 0..4).await.unwrap().unwrap(), b"temp");
+    let mut read = assets.read_stream(&private).await.unwrap().unwrap();
+    assert_eq!(futures::StreamExt::next(&mut read).await.unwrap().unwrap(), b"temporary xhtml");
+    assert!(ObjectStore::read_small(source.as_ref(), &private).await.unwrap().is_none());
 
     assert!(objects.write_small(&original, b"replacement".to_vec()).await.is_err());
     assert!(objects.delete(&original).await.is_err());
@@ -108,6 +115,7 @@ async fn reader_admission_uses_the_delegated_fence_not_the_source_store() {
         source.clone(),
         Some(StagingTarget::new(staging.clone(), staging)),
         Some(delegated_fence(authority.clone())),
+        None,
     );
     let objects = reader.objects();
 
@@ -137,7 +145,7 @@ async fn missing_fence_fails_closed_and_leaves_the_source_untouched() {
     let prefix = novel_prefix();
     let key = section_key();
     ObjectStore::write_small(source.as_ref(), &key, b"canonical".to_vec()).await.unwrap();
-    let reader = ReaderStores::new(source.clone(), source.clone(), None, None);
+    let reader = ReaderStores::new(source.clone(), source.clone(), None, None, None);
     let objects = reader.objects();
 
     assert!(objects.access_fence().is_none());
@@ -171,6 +179,7 @@ async fn closed_or_replaced_gate_denies_the_lease_everywhere() {
         source.clone(),
         None,
         Some(delegated_fence(authority.clone())),
+        None,
     );
     let objects = reader.objects();
     let mut lease = NovelReadLease::admit(&objects, &prefix, "reader-test").await.unwrap();
@@ -221,6 +230,7 @@ async fn leased_chunk_reads_stay_pinned_to_the_admitted_lease() {
         source.clone(),
         None,
         Some(delegated_fence(authority.clone())),
+        None,
     );
     let objects = reader.objects();
 
@@ -285,7 +295,7 @@ async fn mutable_fingerprint_fallback_keeps_the_original_admitted_reader() {
     let prefix = novel_prefix();
     let key = section_key();
     ObjectStore::write_small(source.as_ref(), &key, b"original".to_vec()).await.unwrap();
-    let reader = ReaderStores::new(Arc::new(LeasedOnlySource(source.clone())), source.clone(), None, Some(delegated_fence(authority.clone())));
+    let reader = ReaderStores::new(Arc::new(LeasedOnlySource(source.clone())), source.clone(), None, Some(delegated_fence(authority.clone())), None);
     let mut lease = NovelReadLease::admit(&reader.objects(), &prefix, "fingerprint-reader").await.unwrap();
     let fingerprints = [ObjectFingerprint { key: key.clone(), sha256: Sha256::digest(b"original").into() }];
     assert_eq!(lease.verify_fingerprints(&fingerprints).await.unwrap(), None);
@@ -295,4 +305,75 @@ async fn mutable_fingerprint_fallback_keeps_the_original_admitted_reader() {
     authority.close_gate(&prefix, "replacement").await.unwrap();
     assert!(lease.verify_fingerprints(&fingerprints).await.is_err());
     lease.release().await.unwrap();
+}
+
+#[test]
+fn small_opens_are_bounded_by_wire_size_decoded_size_and_remaining_budget() {
+    use reader_storage::section_window;
+    let limit = narou_rs::platform::staging::ASSET_CHUNK_BYTES as u64;
+    let small = Some((5, 10));
+    assert_eq!(section_window([small; 100].into_iter(), 1_000), 100);
+    assert_eq!(section_window([small; 5].into_iter(), 29), 2);
+    assert_eq!(section_window([small; 5].into_iter(), 20), 2);
+    for barrier in [Some((limit + 1, 5)), Some((5, limit + 1)), None] {
+        assert_eq!(section_window([small, small, barrier, small].into_iter(), u64::MAX), 2);
+        assert_eq!(section_window([barrier, small].into_iter(), u64::MAX), 1);
+    }
+    assert_eq!(section_window([small, small].into_iter(), 1), 1);
+}
+
+/// Transfer references carry one known size for both the stored and the
+/// decoded side. Their writer-batch windows must still admit a lone first
+/// body that crosses the remaining budget, because those loops always read
+/// the next key while the running total is below the limit.
+#[test]
+fn transfer_sized_windows_keep_the_crossing_first_body() {
+    use reader_storage::section_window;
+    let sized = |n: u64| Some((n, n));
+    assert_eq!(section_window([sized(10), sized(10), sized(10)].into_iter(), 25), 2);
+    assert_eq!(section_window([sized(10), sized(10)].into_iter(), 5), 1);
+    assert_eq!(section_window([sized(10)].into_iter(), 0), 1);
+    let limit = narou_rs::platform::staging::ASSET_CHUNK_BYTES as u64;
+    assert_eq!(section_window([sized(1), sized(limit + 1), sized(1)].into_iter(), u64::MAX), 1);
+}
+
+#[tokio::test]
+async fn reader_batches_check_the_delegated_lease_before_and_after_io() {
+    use narou_rs::platform::PlatformFuture;
+    use narou_rs::error::Result;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ClosingBatch {
+        authority: Arc<MemoryObjectStore>,
+        calls: AtomicUsize,
+    }
+    impl reader_storage::ReaderBatch for ClosingBatch {
+        fn read_many<'a>(&'a self, keys: &'a [ObjectKey], max_bytes: u64)
+            -> PlatformFuture<'a, Result<Vec<Option<Vec<u8>>>>> {
+            Box::pin(async move {
+                assert_eq!(keys, &[section_key()]);
+                assert_eq!(max_bytes, 16);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.authority.close_gate(&novel_prefix(), "writer-op").await?;
+                Ok(vec![Some(b"old body".to_vec())])
+            })
+        }
+    }
+
+    let source = Arc::new(MemoryObjectStore::new());
+    let authority = Arc::new(MemoryObjectStore::new());
+    let batch = Arc::new(ClosingBatch { authority: authority.clone(), calls: AtomicUsize::new(0) });
+    let reader = ReaderStores::new(source.clone(), source.clone(), None,
+        Some(delegated_fence(authority.clone())), Some(batch.clone()));
+    let objects = reader.objects();
+    let prefix = novel_prefix();
+    let mut lease = NovelReadLease::admit(&objects, &prefix, "reader-batch").await.unwrap();
+    let outside = ObjectKey::try_new("novels/site/other/本文/1.yaml").unwrap();
+    assert!(objects.read_small_leased_many(&prefix, lease.lease(), &[outside], 16).await.is_err());
+    assert_eq!(batch.calls.load(Ordering::SeqCst), 0);
+    assert!(lease.read_small_many(&[section_key()], 16).await.is_err(), "reject data after gate closure");
+    assert_eq!(batch.calls.load(Ordering::SeqCst), 1);
+    assert!(lease.read_small_many(&[section_key()], 16).await.is_err());
+    assert_eq!(batch.calls.load(Ordering::SeqCst), 1, "reject a stale lease before any I/O");
+    assert_eq!(source.gate_info(&prefix).await.unwrap().pending_readers, 0);
 }

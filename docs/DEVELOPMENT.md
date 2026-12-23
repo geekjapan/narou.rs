@@ -8,13 +8,21 @@
 - 特に `regex::Regex::new(r"...").unwrap()` の直後に `.` で始まる式を書くとコンパイルエラーになる
 - セミコロンで終わらせるか変数に代入すること
 
-## フォークの開発状況（2026-12-12）
+## フォークの開発状況（2026-12-23）
 
-このフォークの `Cargo.toml` は v0.7.1。未リリースの変更は [変更履歴](../VERSION.md) に、コマンドごとの対応範囲は [COMMANDS.md](../COMMANDS.md) に記載する。
+このフォークの `Cargo.toml` は v0.7.6。未リリースの変更は [変更履歴](../VERSION.md) に、コマンドごとの対応範囲は [COMMANDS.md](../COMMANDS.md) に記載する。
 
 - [EPUB エンジンの選択](../README.md#epub-エンジンの選択) と [取得処理などの追加設定](../README.md#このフォークで追加の処理を有効にする) は、既定で上流の動作に合わせている。
 - [FumiLoom 連携](fumiloom.md) は CLI・ネイティブ Web に対応。Linux x86_64 で v0.1.1 の実 CLI、Firefox での YAML・SQLite 操作、EPUBCheck 5.3.0 による検証を実施した。[自動テストの実行手順](../tests/README.md#fumiloom-連携の回帰テスト)も参照。
 - 標準 XMP 付き JPEG で失敗した公開作品 2 作は、[FumiLoom #74](https://github.com/geekjapan/FumiLoom/issues/74) の修正後に画像を変更せず再検証済み。電子書籍リーダー実機での表示と端末送信は今回の対象外。
+
+## 依存関係の脆弱性監査 (2026-12)
+- `cargo audit --deny warnings` をルート `Cargo.lock` と `about-probe/Cargo.lock` に実行し、Platform portability の `audit` ジョブと Release の `audit` ジョブで必須化している。ローカルも同じ `.cargo/audit.toml` を使う。
+- `.cargo/audit.toml` の `ignore` は修正版が存在しない unmaintained 情報勧告だけに使う。現時点は chrono / chrono-tz / chrono-tz-build (`RUSTSEC-2026-0543` / `0555` / `0559`) と serde_yaml 経由の unsafe-libyaml (`RUSTSEC-2024-0449`)。脆弱性・unsound・yank は拒否したままにし、移行が済んだ ignore は削除する。
+- 組み込み Lite の依存は上流 AozoraEpub3_Lite の lockfile で管理する。上流の Platform / Release にも `cargo audit --deny warnings` を置き、2026-12-20 の v0.2.2 で zip 6.0 の脆弱性 7 件と yank された pin-project-lite を解消済み。
+- sccache / WebDAV のフォールバックは通常のログ行にし、警告アノテーションを出さない。GitHub Actions は Node.js 24 対応のメジャー版 (checkout@v5 / upload-artifact@v6 / download-artifact@v7 / actions/cache@v5 など) を使う。
+- `Swatinem/rust-cache@v2` は `save-if: false` の復元専用にする。多数ジョブが並列に保存すると GitHub Actions cache API のレート制限警告 (`You've hit a rate limit...`) が注釈に出るため。コンパイル結果の共有は sccache (WebDAV / GitHub Actions cache フォールバック) が担う。
+- ライセンス表は `cargo-about` 0.9.3 で再生成したあと `python3 scripts/normalize-license-notices.py Third-Party-License.md Third-Party-License-non-GPL.md` で同一ライセンス名ブロックの順序と `Used by` 一覧を正規化する。cargo-about は同じライセンス名のブロック順が実行ごとに変わるため、正規化しないと license CI が偶発的に失敗する (2026-12-21)。
 
 ## 過去の互換性検証（2026-08、上流 v0.3.6 同期時点）
 

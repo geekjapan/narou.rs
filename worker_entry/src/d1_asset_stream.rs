@@ -52,6 +52,32 @@ impl D1ObjectStore {
         Ok((bytes, stored_length as u64))
     }
 
+    /// Whole, physical reader opens only, after resolving logical references.
+    /// Fetch one inline chunk and its checksum in the same primary snapshot.
+    /// Never let a larger BLOB cross the D1 binding on this fast path.
+    pub(crate) async fn read_whole_small(&self, key: &ObjectKey) -> Result<Option<AssetStream>> {
+        let limit = JsValue::from_f64(ASSET_CHUNK_BYTES as f64);
+        let rows = self.prepare(
+            "SELECT size,encoding,crc32,CASE WHEN size BETWEEN 0 AND ? AND length(data)<=? THEN data END FROM objects WHERE object_key=?",
+            vec![limit.clone(), limit, key.as_ref().into()],
+        )?.raw_js_value().await.map_err(worker_error)?;
+        let Some(row) = rows.first() else { return Ok(None) };
+        let columns = row.dyn_ref::<worker::js_sys::Array>()
+            .ok_or_else(|| worker_error("invalid inline object row"))?;
+        let data = columns.get(3);
+        if data.is_null() || data.is_undefined() {
+            // Chunked or oversized. Keep generation checks on every slice.
+            return self.read_asset(key).await;
+        }
+        let size = u64::try_from(js_value_to_i64(&columns.get(0))).map_err(worker_error)?;
+        let encoding = ObjectEncoding::parse(&js_value_to_string(&columns.get(1))
+            .ok_or_else(|| worker_error("missing object encoding"))?)?;
+        let crc = u32::try_from(js_value_to_i64(&columns.get(2))).map_err(worker_error)?;
+        let bytes = bounded_blob_bytes(&data, ASSET_CHUNK_BYTES)?;
+        let raw: AssetStream = Box::pin(futures::stream::once(async move { Ok(bytes) }));
+        Ok(Some(decode_stream(raw, encoding, size, crc)))
+    }
+
     pub(super) async fn read_asset(&self, key: &ObjectKey) -> Result<Option<AssetStream>> {
         let Some(header) = self.asset_header(key).await? else { return Ok(None); };
         self.renew_stage_progress(key).await?;
@@ -75,7 +101,8 @@ impl D1ObjectStore {
     }
 
 
-    pub(super) async fn read_asset_stream_range(&self,key:&ObjectKey,range:std::ops::Range<u64>)->Result<Option<AssetStream>>{self.read_asset_stream_range_generation(key,range,None).await}
+    /// Physical D1 read. Call only after resolving any logical transfer reference.
+    pub(crate) async fn read_asset_stream_range(&self,key:&ObjectKey,range:std::ops::Range<u64>)->Result<Option<AssetStream>>{self.read_asset_stream_range_generation(key,range,None).await}
     pub(super) async fn read_asset_stream_range_generation(&self,key:&ObjectKey,range:std::ops::Range<u64>,expected:Option<&str>)->Result<Option<AssetStream>>{
         let Some(header)=self.asset_header(key).await? else{return Ok(None);};if expected.is_some_and(|expected|expected!=header.generation){return Err(worker_error("referenced D1 generation changed"));}let end=if range.end==u64::MAX{header.size}else{range.end};
         if range.start>end||end>header.size{return Err(worker_error("asset range exceeds object"));}

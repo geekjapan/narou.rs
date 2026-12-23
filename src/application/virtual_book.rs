@@ -31,6 +31,7 @@ struct SectionReference {
     index: String,
     href: String,
     chapter: String,
+    member_index: usize,
     aliases: Arc<BTreeMap<String, String>>,
 }
 
@@ -177,23 +178,134 @@ pub fn list_entries<'a>(
     entries
 }
 
+/// Materialized discovery result for a browser EPUB plan: the final TOC,
+/// the ordered member section keys (with synthetic index/href/chapter),
+/// the alias -> source illustration mapping and per-member reference
+/// aliases, without re-reading the section stream.
+pub struct VirtualPlan {
+    pub toc: TocFile,
+    pub sections: Vec<VirtualPlanSection>,
+    /// Book-local alias (for example `挿絵/v12-0.png`) -> member logical key.
+    pub illustrations: BTreeMap<String, ObjectKey>,
+    pub members: Vec<VirtualPlanMember>,
+}
+
+pub struct VirtualPlanSection {
+    pub key: ObjectKey,
+    pub index: String,
+    pub href: String,
+    pub chapter: String,
+    pub member_index: usize,
+    /// Hex SHA-256 of the raw section bytes seen during discovery.
+    pub sha256: String,
+}
+
+pub struct VirtualPlanMember {
+    pub id: i64,
+    /// Reference string in this member's sections -> book-local alias.
+    pub aliases: BTreeMap<String, String>,
+}
+
+struct Discovered {
+    subtitles: Vec<crate::downloader::SubtitleInfo>,
+    references: Vec<SectionReference>,
+    tocs: Vec<TocReference>,
+    sources: BTreeMap<ObjectKey, String>,
+    members: Vec<VirtualPlanMember>,
+}
+
+fn plan_toc(record: &NovelRecord, subtitles: Vec<crate::downloader::SubtitleInfo>) -> TocFile {
+    TocFile {
+        title: record.title.clone(),
+        author: record.author.clone(),
+        toc_url: record.toc_url.clone(),
+        story: None,
+        subtitles,
+        novel_type: Some(record.novel_type),
+    }
+}
+
 pub async fn load(
     mut scope: NovelReadScope,
     record: &NovelRecord,
     members: &[i64],
     repository: &dyn NovelRepository,
     persistence: &PersistenceService,
+    order: Option<&super::epub_order::SavedOrder>,
 ) -> Result<VirtualBook> {
     if members.is_empty() {
         return Err(NarouError::InvalidTarget("バーチャル小説にメンバーがありません".into()));
     }
-    let prepared: Result<_> = async {
-    let records = load_admitted_member_records(&mut scope, repository, members).await?;
+    let discovered = match discover(&mut scope, record, members, repository, persistence, order).await {
+        Ok(discovered) => discovered,
+        Err(error) => { let _ = scope.release_all().await; return Err(error); }
+    };
+    let Discovered { subtitles, references, tocs, sources, .. } = discovered;
+    let sections = Box::pin(futures::stream::try_unfold(
+        (references.into_iter(), tocs, scope),
+        |(mut references, tocs, mut scope)| async move {
+            let read: Result<_> = async {
+                let Some(reference) = references.next() else {
+                    for toc in &tocs {
+                        let bytes = scope.read_small(&toc.prefix, &toc.key).await?
+                            .ok_or_else(|| NarouError::NotFound(toc.key.to_string()))?;
+                        verify_revision(&toc.key, &bytes, &toc.sha256)?;
+                    }
+                    return Ok(None);
+                };
+                let bytes = scope.read_small(&reference.prefix, &reference.key).await?
+                    .ok_or_else(|| NarouError::NotFound(reference.key.to_string()))?;
+                verify_revision(&reference.key, &bytes, &reference.sha256)?;
+                let mut section = deserialize_section(&bytes)?;
+                section.index = reference.index;
+                section.href = reference.href;
+                section.chapter = reference.chapter;
+                section.subchapter.clear();
+                for text in [&mut section.element.introduction, &mut section.element.body, &mut section.element.postscript] {
+                    let (rewritten, _) = crate::illustration_refs::rewrite(std::mem::take(text), |value| {
+                        reference.aliases.get(value).cloned()
+                    });
+                    *text = rewritten;
+                }
+                Ok(Some(section))
+            }.await;
+            match read {
+                Ok(Some(section)) => Ok(Some((section, (references, tocs, scope)))),
+                Ok(None) => { let _ = scope.release_all().await; Ok(None) }
+                Err(error) => { let _ = scope.release_all().await; Err(error) }
+            }
+        },
+    ));
+    Ok(VirtualBook {
+        toc: plan_toc(record, subtitles),
+        sections,
+        illustrations: sources.into_iter().map(|(key, name)| (name, key)).collect(),
+    })
+}
+
+/// Shared discovery pass behind [`load`] and [`load_plan`]: admits member
+/// readers, reads member TOCs, illustration indexes and raw sections,
+/// assigns synthetic indices/chapters/hrefs and image aliases, and applies
+/// the EPUB order when it is custom. The caller keeps `scope` handling
+/// (release on error / stream ownership) identical to `load`.
+async fn discover(
+    scope: &mut NovelReadScope,
+    _record: &NovelRecord,
+    members: &[i64],
+    repository: &dyn NovelRepository,
+    persistence: &PersistenceService,
+    order: Option<&super::epub_order::SavedOrder>,
+) -> Result<Discovered> {
+    let records = load_admitted_member_records(scope, repository, members).await?;
     let mut subtitles = Vec::new();
     let mut references = Vec::new();
     let mut tocs = Vec::new();
+    let order = order.filter(|o| o.is_custom());
+    let mut episode_keys = Vec::new();
+    let mut owners = Vec::new();
     let mut sources: BTreeMap<ObjectKey, String> = BTreeMap::new();
-    for id in members {
+    let mut member_aliases: Vec<VirtualPlanMember> = Vec::with_capacity(members.len());
+    for (member_index, id) in members.iter().enumerate() {
         let member = &records[id];
         let keys = NovelObjectKeys::new(&member.sitename, &member.file_title, member.use_subdirectory)?;
         let prefix = ObjectPrefix::from(keys.prefix().clone());
@@ -206,6 +318,10 @@ pub async fn load(
         let image_index = persistence.load_cache(&mut scope.lease_for(&prefix).await?, &keys).await?;
         let mut aliases = BTreeMap::new();
         let member_start = references.len();
+        if order.is_some() {
+            episode_keys.extend(super::epub_order::member_keys(*id, &toc.subtitles));
+            owners.resize(owners.len() + toc.subtitles.len(), *id);
+        }
         for (position, mut subtitle) in toc.subtitles.into_iter().enumerate() {
             let key = keys.section(&subtitle.index, &subtitle.file_subtitle);
             let bytes = scope.read_small(&prefix, &key).await?
@@ -248,67 +364,72 @@ pub async fn load(
                 index: sequence,
                 href: subtitle.href.clone(),
                 chapter: subtitle.chapter.clone(),
+                member_index,
                 aliases: Arc::default(),
             });
             subtitles.push(subtitle);
         }
+        member_aliases.push(VirtualPlanMember { id: *id, aliases: aliases.clone() });
         let aliases = Arc::new(aliases);
         for reference in &mut references[member_start..] {
             reference.aliases = aliases.clone();
         }
     }
-    Ok((subtitles, references, tocs, sources))
-    }.await;
-    let (subtitles, references, tocs, sources) = match prepared {
-        Ok(prepared) => prepared,
+    if let Some(order) = order {
+        // Move the immutable body reference and its image aliases with each
+        // episode. Only the synthetic book index and chapter breaks change.
+        order.reorder(&episode_keys, |a, b| {
+            subtitles.swap(a, b);
+            references.swap(a, b);
+            owners.swap(a, b);
+        });
+        let mut previous = None;
+        for (i, ((subtitle, reference), owner)) in subtitles.iter_mut().zip(&mut references).zip(owners).enumerate() {
+            subtitle.index = (i + 1).to_string();
+            subtitle.chapter.clear();
+            if previous != Some(owner) { subtitle.chapter.clone_from(&records[&owner].title); }
+            reference.index.clone_from(&subtitle.index);
+            reference.chapter.clone_from(&subtitle.chapter);
+            previous = Some(owner);
+        }
+    }
+    Ok(Discovered { subtitles, references, tocs, sources, members: member_aliases })
+}
+
+/// Discovery-only counterpart of [`load`] for browser EPUB plans: same
+/// member admission, TOC/section reads, alias assignment and EPUB order,
+/// but the result is materialized keys instead of a section stream, so the
+/// caller can resolve S3 inputs without re-reading bodies. Scope leases are
+/// released before returning (a clone sharing the caller's map releases
+/// nothing until the parent scope is dropped, exactly like `load`).
+pub async fn load_plan(
+    mut scope: NovelReadScope,
+    record: &NovelRecord,
+    members: &[i64],
+    repository: &dyn NovelRepository,
+    persistence: &PersistenceService,
+    order: Option<&super::epub_order::SavedOrder>,
+) -> Result<VirtualPlan> {
+    if members.is_empty() {
+        return Err(NarouError::InvalidTarget("バーチャル小説にメンバーがありません".into()));
+    }
+    let discovered = match discover(&mut scope, record, members, repository, persistence, order).await {
+        Ok(discovered) => discovered,
         Err(error) => { let _ = scope.release_all().await; return Err(error); }
     };
-    let sections = Box::pin(futures::stream::try_unfold(
-        (references.into_iter(), tocs, scope),
-        |(mut references, tocs, mut scope)| async move {
-            let read: Result<_> = async {
-                let Some(reference) = references.next() else {
-                    for toc in &tocs {
-                        let bytes = scope.read_small(&toc.prefix, &toc.key).await?
-                            .ok_or_else(|| NarouError::NotFound(toc.key.to_string()))?;
-                        verify_revision(&toc.key, &bytes, &toc.sha256)?;
-                    }
-                    return Ok(None);
-                };
-                let bytes = scope.read_small(&reference.prefix, &reference.key).await?
-                    .ok_or_else(|| NarouError::NotFound(reference.key.to_string()))?;
-                verify_revision(&reference.key, &bytes, &reference.sha256)?;
-                let mut section = deserialize_section(&bytes)?;
-                section.index = reference.index;
-                section.href = reference.href;
-                section.chapter = reference.chapter;
-                section.subchapter.clear();
-                for text in [&mut section.element.introduction, &mut section.element.body, &mut section.element.postscript] {
-                    let (rewritten, _) = crate::illustration_refs::rewrite(std::mem::take(text), |value| {
-                        reference.aliases.get(value).cloned()
-                    });
-                    *text = rewritten;
-                }
-                Ok(Some(section))
-            }.await;
-            match read {
-                Ok(Some(section)) => Ok(Some((section, (references, tocs, scope)))),
-                Ok(None) => { let _ = scope.release_all().await; Ok(None) }
-                Err(error) => { let _ = scope.release_all().await; Err(error) }
-            }
-        },
-    ));
-    Ok(VirtualBook {
-        toc: TocFile {
-            title: record.title.clone(),
-            author: record.author.clone(),
-            toc_url: record.toc_url.clone(),
-            story: None,
-            subtitles,
-            novel_type: Some(record.novel_type),
-        },
-        sections,
-        illustrations: sources.into_iter().map(|(key, name)| (name, key)).collect(),
+    let _ = scope.release_all().await;
+    Ok(VirtualPlan {
+        toc: plan_toc(record, discovered.subtitles),
+        sections: discovered.references.iter().map(|reference| VirtualPlanSection {
+            key: reference.key.clone(),
+            index: reference.index.clone(),
+            href: reference.href.clone(),
+            chapter: reference.chapter.clone(),
+            member_index: reference.member_index,
+            sha256: hex::encode(reference.sha256),
+        }).collect(),
+        illustrations: discovered.sources.into_iter().map(|(key, name)| (name, key)).collect(),
+        members: discovered.members,
     })
 }
 
@@ -320,7 +441,12 @@ fn verify_revision(key: &ObjectKey, bytes: &[u8], expected: &[u8; 32]) -> Result
     Ok(())
 }
 
-fn image_key(keys: &NovelObjectKeys, index: Option<&IllustrationIndex>, reference: &str) -> Option<ObjectKey> {
+/// Map one raw section image reference to the member's logical illustration
+/// key: illustration index source/mitemin lookup first, remote sources
+/// rejected, then `挿絵/` names and plain relative paths under the novel
+/// prefix. Shared with the Worker browser EPUB source-plan builder so both
+/// lanes discover exactly the same candidate images.
+pub fn image_key(keys: &NovelObjectKeys, index: Option<&IllustrationIndex>, reference: &str) -> Option<ObjectKey> {
     let decoded = reference.contains('&').then(|| crate::downloader::util::decode_html_text(reference));
     let reference = decoded.as_deref().unwrap_or(reference);
     if let Some(filename) = index.and_then(|index| {
@@ -423,7 +549,7 @@ mod tests {
             save_member(&store, &two, "second body").await;
             let repository = MemoryNovelRepository::from_records(vec![one, two]);
             let persistence = PersistenceService::new(store);
-            let mut book = load(NovelReadScope::new(persistence.objects(), "virtual-test"), &record(9, "小説"), &[2, 1], &repository, &persistence).await.unwrap();
+            let mut book = load(NovelReadScope::new(persistence.objects(), "virtual-test"), &record(9, "小説"), &[2, 1], &repository, &persistence, None).await.unwrap();
             let first = book.sections.next().await.unwrap().unwrap();
             assert_eq!((first.index.as_str(), first.chapter.as_str(), first.element.body.as_str()), ("1", "Book 2", "second body"));
             assert_eq!(first.element.introduction, "member introduction");
@@ -432,6 +558,36 @@ mod tests {
             let second = book.sections.next().await.unwrap().unwrap();
             assert_eq!((second.index.as_str(), second.chapter.as_str(), second.element.body.as_str()), ("2", "Book 1", "first body"));
             assert!(book.sections.next().await.is_none());
+        });
+    }
+
+    #[test]
+    fn virtual_plan_mirrors_load_discovery_without_a_stream() {
+        use crate::platform::ObjectStore;
+        futures::executor::block_on(async {
+            let store = Arc::new(crate::platform::mocks::MemoryObjectStore::new());
+            let one = record(1, "小説");
+            let two = record(2, "小説");
+            let (keys_one, _) = save_member(&store, &one, "first ［＃挿絵（挿絵/a.png）入る］").await;
+            let (keys_two, _) = save_member(&store, &two, "second body").await;
+            let image = keys_one.illustration("a.png").unwrap();
+            store.write_small(&image, b"image".to_vec()).await.unwrap();
+            let repository = MemoryNovelRepository::from_records(vec![one, two]);
+            let persistence = PersistenceService::new(store);
+            let plan = load_plan(NovelReadScope::new(persistence.objects(), "virtual-plan-test"), &record(9, "小説"), &[2, 1], &repository, &persistence, None).await.unwrap();
+            assert_eq!(plan.toc.subtitles.len(), 2);
+            assert_eq!((plan.toc.subtitles[0].index.as_str(), plan.toc.subtitles[0].chapter.as_str()), ("1", "Book 2"));
+            assert_eq!(plan.sections[0].key, keys_two.section("1", "episode"));
+            assert_eq!((plan.sections[0].member_index, plan.sections[0].index.as_str(), plan.sections[0].chapter.as_str()), (0, "1", "Book 2"));
+            assert_eq!(plan.sections[1].key, keys_one.section("1", "episode"));
+            assert_eq!(plan.sections[1].member_index, 1);
+            assert_eq!(plan.sections[1].sha256.len(), 64);
+            assert_eq!(plan.members.len(), 2);
+            assert_eq!(plan.members[0].id, 2);
+            assert!(plan.members[0].aliases.is_empty());
+            assert_eq!(plan.members[1].id, 1);
+            assert_eq!(plan.members[1].aliases.get("挿絵/a.png").map(String::as_str), Some("挿絵/v1-0.png"));
+            assert_eq!(plan.illustrations.get("挿絵/v1-0.png"), Some(&image));
         });
     }
 
@@ -451,14 +607,14 @@ mod tests {
             store.write_small(&key, crate::downloader::persistence::serialize_section(&section).unwrap().into_bytes()).await.unwrap();
             let repository = MemoryNovelRepository::from_records(vec![member]);
             let persistence = PersistenceService::new(store.clone());
-            let mut book = load(NovelReadScope::new(persistence.objects(), "virtual-test"), &record(9, "小説"), &[1], &repository, &persistence).await.unwrap();
+            let mut book = load(NovelReadScope::new(persistence.objects(), "virtual-test"), &record(9, "小説"), &[1], &repository, &persistence, None).await.unwrap();
             // Even a writer that forgot to bump download_revision cannot cause
             // a mixed response: the prepared reference pins actual content.
             section.element.body = "replacement".into();
             store.write_small(&key, crate::downloader::persistence::serialize_section(&section).unwrap().into_bytes()).await.unwrap();
             assert!(book.sections.next().await.unwrap().is_err());
 
-            let mut book = load(NovelReadScope::new(persistence.objects(), "virtual-test"), &record(9, "小説"), &[1], &repository, &persistence).await.unwrap();
+            let mut book = load(NovelReadScope::new(persistence.objects(), "virtual-test"), &record(9, "小説"), &[1], &repository, &persistence, None).await.unwrap();
             assert!(book.sections.next().await.unwrap().is_ok());
             let mut changed_toc = toc;
             changed_toc.title = "new generation".into();
@@ -480,7 +636,7 @@ mod tests {
             let repository = MemoryNovelRepository::from_records(vec![member]);
             let persistence = PersistenceService::new(store.clone());
             let mut scope = NovelReadScope::new(persistence.objects(), "virtual-epub");
-            let mut book = load(scope.clone(), &record(9, "小説"), &[1], &repository, &persistence).await.unwrap();
+            let mut book = load(scope.clone(), &record(9, "小説"), &[1], &repository, &persistence, None).await.unwrap();
             assert!(book.sections.next().await.unwrap().unwrap().element.body.contains("old body"));
             assert!(book.sections.next().await.is_none());
             assert_eq!(store.gate_info(&prefix).await.unwrap().pending_readers, 1);
@@ -554,7 +710,7 @@ mod tests {
                 inner: MemoryNovelRepository::from_records(vec![member]), objects: objects.clone(), replaced: AtomicBool::new(false),
             };
             let persistence = PersistenceService::new(objects);
-            let mut book = load(NovelReadScope::new(persistence.objects(), "current-member-test"), &record(9, "小説"), &[1], &repository, &persistence).await.unwrap();
+            let mut book = load(NovelReadScope::new(persistence.objects(), "current-member-test"), &record(9, "小説"), &[1], &repository, &persistence, None).await.unwrap();
             assert_eq!(book.toc.subtitles[0].chapter, "Current member title");
             let section = book.sections.next().await.unwrap().unwrap();
             assert_eq!(section.chapter, "Current member title");

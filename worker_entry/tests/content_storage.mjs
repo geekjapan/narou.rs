@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import { createS3MultipartFixture } from './s3_multipart_fixture.mjs';
 import { animationFixture, verifyPng, isAnimation } from './animation_fixture.mjs';
-import { transferClient } from './transfer.mjs';
+import { fixtureNovel, transferClient } from './transfer.mjs';
 import { renderAcquisitionTopology } from './acquisition_topology.mjs';
 import { localWorkerEnvironment, wranglerPackage } from './read_worker_fixture.mjs';
 
@@ -666,6 +666,37 @@ min_interval: 0.01
     assert.equal(response.status, 200, await response.clone().text());
     assert(epubText(Buffer.from(await response.arrayBuffer())).includes('初回取得の本文です。'));
     return id;
+  }
+
+  await defaultLibrary('transfer-finalize-resume', { required: true });
+  {
+    const client = transferClient(`http://127.0.0.1:${port}`, token);
+    const novel = fixtureNovel('resume-finalize');
+    const session = await client.createImport([novel]);
+    const bytes = session.wire.bytes;
+    const result = await session.batch([{ file_id: 0xffffffff, chunk_index: 0, bytes, final: true }], true);
+    assert.equal(result.receipts[0].outcome, 'finalizing');
+    await session.op('pause');
+    await session.op('resume');
+    assert.equal(session.status.next_action, 'finalize_file');
+    assert.equal(session.status.manifest_confirmed_bytes, String(bytes.length));
+    await session.until(s => s.next_action === 'upload');
+    await session.op('manifest/seal', { size: String(bytes.length), sha256: createHash('sha256').update(bytes).digest('hex') });
+    await session.until(s => s.state === 'transferring');
+    const file = novel.files[0];
+    const uploaded = await session.batch([{ file_id: 0, chunk_index: 0, bytes: file.bytes, final: true }]);
+    assert.equal(uploaded.receipts[0].outcome, 'finalizing');
+    await session.op('pause');
+    await session.op('resume');
+    assert.equal(session.status.next_action, 'finalize_file');
+    await session.until(s => s.next_action === 'upload');
+    await session.op('ready');
+    await session.op('publish', { plan_revision: session.status.plan_revision });
+    await session.until(s => s.state === 'completed');
+    const id = scalar("SELECT id FROM novels WHERE ncode='resume-finalize'");
+    const exported = await client.exportData([id]);
+    assert.deepEqual(exported.files.get('novels/0/toc.yaml'), file.bytes);
+    console.log('PASS S3 manifest and file finalization resume, publication and export');
   }
 
   await defaultLibrary('completion-pacing');
@@ -1619,7 +1650,9 @@ export default class extends Entry {
 `);
     await defaultLibrary('stale-origin-after-transfer', { required: true, entrypoint: staleWrapper });
     await installDefaultSource();
-    sql("INSERT INTO app_state(scope,key,value_json,value_yaml) VALUES ('local','download.interval','0','0'),('local','download.wait-steps','0','0');");
+    // keep-txt=true: the assertion below proves one auto conversion job is
+    // enqueued; keep-txt=false deployments skip that follow-up entirely.
+    sql("INSERT INTO app_state(scope,key,value_json,value_yaml) VALUES ('local','download.interval','0','0'),('local','download.wait-steps','0','0'),('local','convert.keep-txt','true','true');");
     await download(target, false);
     const id = scalar("SELECT id FROM novels WHERE ncode='smoke-novel'");
     const client = transferClient(`http://127.0.0.1:${port}`, token);
@@ -1675,7 +1708,7 @@ export default class extends Entry {
 
   for (const scenario of [
     { name: 'cancel-before-toc', episodes: 3, pauseToc: true },
-    { name: 'cancel-between-episodes', episodes: 3 },
+    { name: 'cancel-between-episodes', episodes: 3, largeLibrary: true },
     { name: 'cancel-final-episode', episodes: 1 },
     { name: 'cancel-between-images', episodes: 1, images: 3 },
     { name: 'cancel-expired-live-invocation', episodes: 1, images: 3, revokeExpired: true },
@@ -1684,6 +1717,10 @@ export default class extends Entry {
     await defaultLibrary(scenario.name, { required: true, ...(scenario.revokeExpired ? { entrypoint: wrapper } : {}) });
     await installDefaultSource();
     sql("INSERT INTO app_state(scope,key,value_json,value_yaml) VALUES ('local','download.interval','0','0'),('local','download.wait-steps','0','0');");
+    if (scenario.largeLibrary) {
+      sql(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<11000)
+           INSERT INTO novel_access_gates(prefix,updated_at) SELECT 'novels/A/'||i,unixepoch() FROM n`);
+    }
     const objectSnapshotSql = "SELECT object_key,size,encoding,crc32,hex(data) AS payload FROM objects ORDER BY object_key";
     const unrelatedObjects = sql(objectSnapshotSql)[0].results;
     sourceEpisodeCount = scenario.episodes;
@@ -1826,7 +1863,13 @@ export default class extends Entry {
         assert.equal(scalar("SELECT COUNT(*) FROM objects WHERE object_key LIKE '%/.illustration_cache.yaml'"), 0,
           'an image still in flight at cancellation is never durably committed, so no saved mapping can exist');
       }
-      await settleCreation(jobId);
+      if (scenario.largeLibrary) {
+        await tick();
+        assert.equal(scalar(`SELECT checkpoint_json IS NULL FROM worker_jobs WHERE job_id=${quote(jobId)}`), 1,
+          'open works must not exhaust the removal page before the cancelled creation');
+      } else {
+        await settleCreation(jobId);
+      }
       // Full fenced cleanup leaves nothing behind for an unpublished creation:
       // no owned numeric reservation, namespace claim, publication receipt,
       // durable checkpoint, record, or stored object survives settlement.
@@ -1842,6 +1885,11 @@ export default class extends Entry {
         'settlement drains every unpublished canonical object');
       assert.deepEqual(sql(objectSnapshotSql)[0].results, unrelatedObjects,
         'settlement removes creation-owned objects but preserves the saved site definition and other unrelated data');
+      if (scenario.largeLibrary) {
+        await download(target, false);
+        assert.equal(scalar("SELECT general_all_no FROM novels WHERE ncode='smoke-novel'"), scenario.episodes);
+        assert.equal(scalar("SELECT COUNT(*) FROM novel_access_gates WHERE prefix GLOB 'novels/A/*' AND closed=0"), 11000);
+      }
       console.log(`PASS ${scenario.name}: durable cancellation, no later fetches or follow-up conversion, full fenced reservation cleanup`);
     } finally {
       sourcePause = null;

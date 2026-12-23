@@ -30,8 +30,12 @@ mod db_handle;
 mod d1_cookie_store;
 mod d1_object_store;
 mod d1_repository;
+mod disconnect;
 mod executor;
+mod epub_order;
 mod epub_stream;
+mod browser_epub_source;
+mod epub_engine;
 mod external_jobs;
 pub mod http;
 mod isolate_cache;
@@ -385,6 +389,15 @@ async fn api_novels(req: Request, env: Env) -> Result<Response> {
         std::sync::Arc::new(d1_repository::D1FreezeStore::new(db)),
         std::sync::Arc::new(narou_rs::application::site_definitions::SiteSettingsSnapshot::new(sites)),
     );
+    let inputs = match repository.web_list_inputs(true).await {
+        Ok(inputs) => inputs,
+        Err(error) => return webui::application_error_response(
+            &narou_rs::application::ApplicationError::platform(error),
+        ),
+    };
+    let virtual_member_ncodes = inputs.virtual_member_ncodes;
+    let request_member_ncodes = (!virtual_member_ncodes.is_empty())
+        .then(|| virtual_member_ncodes.clone());
     let page = library.list_metadata_snapshot(&narou_rs::application::LibraryListRequest {
         search,
         start,
@@ -394,6 +407,7 @@ async fn api_novels(req: Request, env: Env) -> Result<Response> {
         hidden: None,
         include_hidden: true,
         exclude_ids: Vec::new(),
+        virtual_member_ncodes: request_member_ncodes,
         attribute_tags_enabled: attributes_enabled,
     }, |query| async {
         repository.raw_list_snapshot(query).await
@@ -422,6 +436,7 @@ async fn api_novels(req: Request, env: Env) -> Result<Response> {
                 "length": row.length,
                 "toc_url": row.toc_url,
                 "general_all_no": row.general_all_no,
+                "virtual_member_ncodes": virtual_member_ncodes.get(&row.id).cloned().unwrap_or_default(),
             })
         })
         .collect::<Vec<_>>();
@@ -508,7 +523,7 @@ async fn api_novel(req: Request, env: Env) -> Result<Response> {
     // 未対応のサブパスは 404。
     let known = matches!(
         tail,
-        "download.epub" | "author_comments" | "freeze" | "unfreeze" | "tag" | "tags"
+        "download.epub" | "author_comments" | "epub_order" | "freeze" | "unfreeze" | "tag" | "tags"
     ) || tail == "tags/remove"
         || tail.starts_with("illustrations/");
     if !known {
@@ -525,6 +540,17 @@ async fn api_novel(req: Request, env: Env) -> Result<Response> {
     if let Some(name) = tail.strip_prefix("illustrations/") {
         return match method {
             Method::Get | Method::Head => api_novel_illustration(req, env, id, name).await,
+            _ => Response::error("Method Not Allowed", 405),
+        };
+    }
+    // EPUB の話順は GET (ビュー) / POST (更新) を持つ。サービス選択は
+    // メソッドごとに変わる (GET=読み取り面, POST=更新面) ので、ハンドラ側に
+    // 委ねる。
+    if tail == "epub_order" {
+        return match method {
+            Method::Get | Method::Head | Method::Post => {
+                epub_order::handle(req, env, id).await
+            }
             _ => Response::error("Method Not Allowed", 405),
         };
     }
@@ -621,6 +647,17 @@ pub(crate) async fn build_epub_with_services(
     epub_stream::build_epub_with_services(req, env, services, id, virtual_only).await
 }
 
+/// ブラウザ EPUB 変換プランを返す (認証は呼び出し側)。組み立て済みの
+/// services を受け取る形は [`build_epub_with_services`] と同じ。
+pub(crate) async fn browser_epub_plan_response(
+    req: &Request,
+    env: &Env,
+    services: &composition::ReadServices,
+    id: i64,
+) -> Result<Response> {
+    epub_stream::browser_epub_plan_response(req, env, services, id).await
+}
+
 /// 挿絵の一覧が 0 件だったときに、切り分けの材料を Web コンソールへ出す。
 ///
 /// `debug-mode` に依存せず必ず出す (「挿絵が EPUB に入らない」の一次切り分けは
@@ -687,6 +724,19 @@ pub(crate) async fn load_local_settings_map(env: &Env) -> HashMap<String, serde_
         .unwrap_or_default()
 }
 
+/// ブラウザ変換 plan 用: 設定変更を 30 秒キャッシュ越しに読まない。
+/// 変換可否 (convert.keep-txt) や画像オプションを保存直後に plan へ反映させる。
+pub(crate) async fn load_local_settings_map_fresh(env: &Env) -> HashMap<String, serde_yaml::Value> {
+    let Ok(db) = env.d1("DB") else {
+        return HashMap::new();
+    };
+    let handle = DbHandle::ui(std::sync::Arc::new(db));
+    D1SettingsStore::for_writes(handle)
+        .load(SettingScope::Local)
+        .await
+        .unwrap_or_default()
+}
+
 /// `<prefix>/.illustration_cache.yaml` (取得元 URL → ファイル名) を読む。
 /// 未保存・破損は `None` (詳細は debug ログ)。
 async fn load_illustration_index(
@@ -725,6 +775,18 @@ async fn load_global_settings_map(env: &Env) -> HashMap<String, serde_yaml::Valu
     };
     let handle = DbHandle::ui(std::sync::Arc::new(db));
     D1SettingsStore::new(handle)
+        .load(SettingScope::Global)
+        .await
+        .unwrap_or_default()
+}
+
+/// ブラウザ変換 plan 用のグローバル設定 (30 秒キャッシュを介さない)。
+pub(crate) async fn load_global_settings_map_fresh(env: &Env) -> HashMap<String, serde_yaml::Value> {
+    let Ok(db) = env.d1("DB") else {
+        return HashMap::new();
+    };
+    let handle = DbHandle::ui(std::sync::Arc::new(db));
+    D1SettingsStore::for_writes(handle)
         .load(SettingScope::Global)
         .await
         .unwrap_or_default()

@@ -36,11 +36,35 @@ pub(crate) mod sql;
 pub struct TransferReferenceStore{
     db:DbHandle,ordinary_objects:Arc<dyn ObjectStore>,ordinary_assets:Arc<dyn AssetStore>,
     d1:Arc<D1ObjectStore>,remote:Option<Arc<dyn AssetStore>>,
+    reader_d1_metadata: bool,
 }
 impl TransferReferenceStore{
     pub fn new(db:DbHandle,ordinary_objects:Arc<dyn ObjectStore>,ordinary_assets:Arc<dyn AssetStore>,d1:Arc<D1ObjectStore>,remote:Option<Arc<dyn AssetStore>>)->Self{
-        Self{db:db.primary_view(),ordinary_objects,ordinary_assets,d1,remote}
+        Self{db:db.primary_view(),ordinary_objects,ordinary_assets,d1,remote,reader_d1_metadata:false}
     }
+
+    /// Only the delivery composition guarantees that ordinary novel metadata
+    /// lives in this same primary D1. Migration stores keep their own routing.
+    pub(crate) fn with_reader_d1_metadata(mut self) -> Self {
+        self.reader_d1_metadata = true;
+        self
+    }
+    /// Only after resolving transfer overrides (including deleted entries).
+    async fn unmapped_stream(&self, key: &ObjectKey, range: std::ops::Range<u64>)
+        -> Result<Option<AssetStream>> {
+        if self.reader_d1_metadata && key.as_ref().starts_with("novels/")
+            && !is_content_key(key) && !narou_rs::platform::split_store::is_large_asset_key(key)
+        {
+            // The logical lookup above already ruled out transfers and
+            // tombstones. Keep D1's chunk, generation and CRC checks.
+            if range.start == 0 && range.end == u64::MAX {
+                return self.d1.read_whole_small(key).await;
+            }
+            return self.d1.read_asset_stream_range(key, range).await;
+        }
+        self.ordinary_assets.read_stream_range(key, range).await
+    }
+
     fn storage(&self,backend:&str)->Result<&dyn AssetStore>{match backend{
         "d1"=>Ok(self.d1.as_ref()),
         "s3"=>self.remote.as_deref().ok_or_else(||error("referenced S3 storage is unavailable")),
@@ -165,6 +189,47 @@ impl ObjectStore for TransferReferenceStore{
         self.d1.check_open_reader(self.d1.as_ref(),prefix,lease).await?;
         Ok(stream)
     })}
+    /// バッチまとめ読み: admission 検査と `transfer_object_refs` の参照解決を
+    /// バッチ単位の往復にまとめる。参照ヒットはそのままストリーム取得し、
+    /// ミスは ordinary 側のまとめ読みへ入力順を保ったまま一度だけ委譲する。
+    fn read_small_leased_many<'a>(&'a self,prefix:&'a narou_rs::platform::ObjectPrefix,lease:&'a narou_rs::platform::GateLease,keys:&'a [ObjectKey],max_bytes:u64)->PlatformFuture<'a,Result<Vec<Option<Vec<u8>>>>>{Box::pin(async move{
+        for key in keys{if !prefix.matches(key){return Err(error("reader outside novel"));}}
+        self.d1.check_open_reader(self.d1.as_ref(),prefix,lease).await?;
+        let references=self.d1.transfer_references_many(keys).await?;
+        let miss_keys:Vec<ObjectKey>=keys.iter().filter(|key|!references.contains_key(key.as_ref())).cloned().collect();
+        let miss_read=if miss_keys.is_empty(){Vec::new()}else{self.ordinary_objects.read_small_leased_many(prefix,lease,&miss_keys,max_bytes).await?};
+        let mut miss_read=miss_read.into_iter();
+        let mut out=Vec::with_capacity(keys.len());let mut total=0u64;
+        let small_s3=|key:&ObjectKey|references.get(key.as_ref()).filter(|row|row.backend=="s3"&&row.size<=narou_rs::platform::staging::ASSET_CHUNK_BYTES as u64).map(|row|(row.size,row.size));
+        let mut position=0;
+        while position<keys.len(){
+            let pending=&keys[position..];let key=&pending[0];
+            if small_s3(key).is_some(){
+                // Whole small bodies overlap (open, drain and hash check)
+                // inside the four-wide window; results are consumed in
+                // input order. The window fits the remaining budget, except
+                // that a lone first body may cross it, exactly as the
+                // sequential loop did.
+                let count=crate::composition::reader_storage::section_window(pending.iter().map(&small_s3),max_bytes.saturating_sub(total));
+                let opens=pending[..count].iter().map(|key|{let row=&references[key.as_ref()];async move{match self.reference_stream(row.clone(),0..u64::MAX).await{Ok(stream)=>collect_limited(stream,key).await,Err(error)=>Err(error)}}});
+                let mut streams=futures::stream::iter(opens).buffered(4);
+                while let Some(object)=streams.next().await{
+                    let object=object?;
+                    total=total.saturating_add(object.as_ref().map_or(0,|bytes|bytes.len() as u64));out.push(object);position+=1;
+                }
+            }else{
+                let object=if let Some(row)=references.get(key.as_ref()){
+                    collect_limited(self.reference_stream(row.clone(),0..u64::MAX).await?,key).await?
+                }else{
+                    match miss_read.next(){Some(object)=>object,None=>break}
+                };
+                total=total.saturating_add(object.as_ref().map_or(0,|bytes|bytes.len() as u64));out.push(object);position+=1;
+            }
+            if total>=max_bytes{break;}
+        }
+        self.d1.check_open_reader(self.d1.as_ref(),prefix,lease).await?;
+        Ok(out)
+    })}
 
     /// Immutable fingerprints validate against the canonical digest rows, not
     /// fresh body downloads. A logical key bound to a `transfer_object_refs`
@@ -224,7 +289,8 @@ impl ObjectStore for TransferReferenceStore{
         if let Some(row)=self.d1.transfer_reference(key).await?{if row.backend=="deleted"{return Ok(None);}return Ok(Some(ObjectMetadata{key:key.clone(),size:row.size,etag:Some(row.sha256),content_type:content_type_for_key(key).map(str::to_owned),last_modified:chrono::DateTime::parse_from_rfc3339(&row.updated_at).ok().map(|time|time.with_timezone(&Utc))}));}self.ordinary_objects.stat(key).await
     })}
     fn read_small<'a>(&'a self,key:&'a ObjectKey)->PlatformFuture<'a,Result<Option<Vec<u8>>>>{Box::pin(async move{
-        let Some(row)=self.d1.transfer_reference(key).await?else{return self.ordinary_objects.read_small(key).await;};if row.backend=="deleted"{return Ok(None);}if row.size>CAP as u64{return Err(error("logical object exceeds small read cap"));}
+        let Some(row)=self.d1.transfer_reference(key).await?else{return self.ordinary_objects.read_small(key).await;};if row.backend=="deleted"{return Ok(None);}
+        if row.size>CAP as u64{return Err(error("logical object exceeds small read cap"));}
         let mut stream=self.reference_stream(row,0..u64::MAX).await?.ok_or_else(||error("missing reference"))?;let mut out=Vec::new();while let Some(chunk)=stream.next().await{out.extend_from_slice(&chunk?);}Ok(Some(out))
     })}
     fn write_small<'a>(&'a self,key:&'a ObjectKey,data:Vec<u8>)->PlatformFuture<'a,Result<()>>{Box::pin(async move{
@@ -251,7 +317,7 @@ impl ObjectStore for TransferReferenceStore{
     }
     fn list_page<'a>(&'a self,request:&'a ObjectListRequest)->PlatformFuture<'a,Result<ObjectListPage>>{Box::pin(async move{
         let cap=request.limit.get();let base=self.ordinary_objects.list_page(request).await?;let lower=request.prefix.as_ref().trim_end_matches('/');let descendants=format!("{lower}/");let upper=prefix_upper_bound(&descendants);
-        let rows=self.db.prepare("SELECT object_key,blob_key,size,sha256,backend,updated_at,blob_generation FROM transfer_object_refs WHERE (object_key=?1 OR (object_key>=?2 AND object_key<?3) OR ?1='') AND object_key>?4 ORDER BY object_key LIMIT ?5").bind(&[lower.into(),descendants.as_str().into(),upper.as_str().into(),request.cursor.as_deref().unwrap_or("").into(),JsValue::from_f64((cap+1) as f64)]).map_err(error)?.all().await.map_err(error)?.results::<crate::d1_object_store::TransferReference>().map_err(error)?;
+        let rows=self.db.prepare(narou_rs::db::object_query::TRANSFER_REF_PAGE_SQL).bind(&[lower.into(),descendants.as_str().into(),upper.as_str().into(),request.cursor.as_deref().unwrap_or("").into(),JsValue::from_f64((cap+1) as f64)]).map_err(error)?.all().await.map_err(error)?.results::<crate::d1_object_store::TransferReference>().map_err(error)?;
         let refs_more=rows.len()>cap;let cutoff=base.next_cursor.clone().into_iter().chain(if refs_more{Some(rows[cap-1].object_key.clone())}else{None}).min();let mut map=std::collections::BTreeMap::new();for metadata in base.objects{map.insert(metadata.key.to_string(),metadata);}
         for row in rows{let key=ObjectKey::try_new(row.object_key)?;if row.backend=="deleted"{map.remove(key.as_ref());continue;}map.insert(key.to_string(),ObjectMetadata{key,size:row.size,etag:Some(row.sha256),content_type:None,last_modified:chrono::DateTime::parse_from_rfc3339(&row.updated_at).ok().map(|time|time.with_timezone(&Utc))});}
         if let Some(cutoff)=&cutoff{map.retain(|key,_|key<=cutoff);}
@@ -261,7 +327,15 @@ impl ObjectStore for TransferReferenceStore{
 impl AssetStore for TransferReferenceStore{
     fn stat<'a>(&'a self,key:&'a ObjectKey)->PlatformFuture<'a,Result<Option<ObjectMetadata>>>{ObjectStore::stat(self,key)}
     fn read_stream<'a>(&'a self,key:&'a ObjectKey)->PlatformFuture<'a,Result<Option<AssetStream>>>{self.read_stream_range(key,0..u64::MAX)}
-    fn read_stream_range<'a>(&'a self,key:&'a ObjectKey,range:std::ops::Range<u64>)->PlatformFuture<'a,Result<Option<AssetStream>>>{Box::pin(async move{if let Some(row)=self.d1.transfer_reference(key).await?{self.reference_stream(row,range).await}else{self.ordinary_assets.read_stream_range(key,range).await}})}
+    fn read_stream_range<'a>(&'a self, key: &'a ObjectKey, range: std::ops::Range<u64>)
+        -> PlatformFuture<'a, Result<Option<AssetStream>>> {
+        Box::pin(async move {
+            if let Some(row) = self.d1.transfer_reference(key).await? {
+                return self.reference_stream(row, range).await;
+            }
+            self.unmapped_stream(key, range).await
+        })
+    }
     fn read_range<'a>(&'a self,key:&'a ObjectKey,range:std::ops::Range<u64>)->PlatformFuture<'a,Result<Option<Vec<u8>>>>{Box::pin(async move{let length=narou_rs::platform::staging::validate_range(&range)?;let Some(mut stream)=self.read_stream_range(key,range).await?else{return Ok(None);};let mut bytes=Vec::with_capacity(length);while let Some(chunk)=stream.next().await{bytes.extend_from_slice(&chunk?);}if bytes.len()!=length{return Err(error("short reference range"));}Ok(Some(bytes))})}
     fn write_stream<'a>(&'a self,key:&'a ObjectKey,stream:AssetStream)->PlatformFuture<'a,Result<()>>{Box::pin(async move{if let Some(fence)=self.writer_for_key(key).await?{self.write_stream_guarded(&fence,key,stream).await}else{self.ordinary_assets.write_stream(key,stream).await}})}
     fn write_stream_guarded<'a>(&'a self,fence:&'a narou_rs::platform::WriteFence,key:&'a ObjectKey,stream:AssetStream)->PlatformFuture<'a,Result<()>>{Box::pin(async move{
@@ -274,6 +348,10 @@ impl AssetStore for TransferReferenceStore{
     fn copy<'a>(&'a self,source:&'a ObjectKey,target:&'a ObjectKey)->PlatformFuture<'a,Result<()>>{Box::pin(async move{let stream=self.read_stream(source).await?.ok_or_else(||error("copy source missing"))?;self.write_stream(target,stream).await})}
     fn move_or_copy<'a>(&'a self,source:&'a ObjectKey,target:&'a ObjectKey)->PlatformFuture<'a,Result<()>>{Box::pin(async move{if source==target{return Ok(());}self.copy(source,target).await?;AssetStore::delete(self,source).await})}
 }
+
+#[path = "reader_sections.rs"]
+mod reader_sections;
+pub(crate) use reader_sections::ReaderSections;
 
 #[path = "content_asset_stream.rs"]
 mod asset_stream;
@@ -298,6 +376,21 @@ impl ContentBackend {
 
 fn error(value: impl std::fmt::Display) -> NarouError {
     NarouError::Platform(format!("content storage: {value}"))
+}
+
+/// Drain a leased stream into bounded memory (`read_small` と同じ
+/// `SMALL_CAP` 上限)。
+async fn collect_limited(stream: Option<AssetStream>, key: &ObjectKey) -> Result<Option<Vec<u8>>> {
+    let Some(mut stream) = stream else { return Ok(None); };
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if (bytes.len() as u64).saturating_add(chunk.len() as u64) > narou_rs::platform::SMALL_CAP {
+            return Err(error(format!("control object exceeds {} bytes: {key}", narou_rs::platform::SMALL_CAP)));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
 }
 
 #[derive(Deserialize)]
@@ -411,6 +504,17 @@ impl MetadataRow {
 }
 #[derive(Deserialize)]
 struct KeyRow { object_key: String }
+/// Scalar `content_objects` row exposed for browser EPUB plan resolution.
+/// `blob_key` is the physical S3 storage key to presign; `encoding` is the
+/// stored `ObjectEncoding` string (`none`/`brotli`/`deflate`).
+pub struct ContentObjectReference {
+    pub blob_key: String,
+    pub size: u64,
+    pub stored_size: u64,
+    pub encoding: String,
+    pub crc32: u32,
+    pub sha256: String,
+}
 #[derive(Deserialize)]
 struct FingerprintRow { object_key: String, sha256: String }
 #[derive(Deserialize)]
@@ -437,6 +541,42 @@ impl ContentStore {
     async fn reference(&self, key: &ObjectKey) -> Result<Option<Reference>> {
         self.statement("SELECT * FROM content_objects WHERE object_key=?", &[key.as_ref().into()])?
             .first(None).await.map_err(error)
+    }
+    /// Resolve the `content_objects` row for one logical key (no legacy D1
+    /// fallback; callers decide S3 availability and presigning).
+    pub async fn content_object_reference(&self, key: &ObjectKey) -> Result<Option<ContentObjectReference>> {
+        Ok(self.reference(key).await?.map(|row| ContentObjectReference {
+            blob_key: row.blob_key, size: row.size, stored_size: row.stored_size,
+            encoding: row.encoding, crc32: row.crc32, sha256: row.sha256,
+        }))
+    }
+    /// `content_object_reference` のまとめ版 (browser EPUB source plan の
+    /// section 一括解決用)。`references_many` の IN チャンクを共有する。
+    pub async fn content_object_references_many(&self, keys: &[ObjectKey]) -> Result<std::collections::HashMap<String, ContentObjectReference>> {
+        Ok(self.references_many(keys).await?.into_iter().map(|(key, row)| (key, ContentObjectReference {
+            blob_key: row.blob_key, size: row.size, stored_size: row.stored_size,
+            encoding: row.encoding, crc32: row.crc32, sha256: row.sha256,
+        })).collect())
+    }
+    /// `reference` のまとめ版: IN クエリを `FINGERPRINT_BATCH_SIZE` 件ごとに
+    /// 分けて (D1 のバインド上限) 1 往復あたり複数キーを引く。
+    async fn references_many(&self, keys: &[ObjectKey]) -> Result<std::collections::HashMap<String, Reference>> {
+        let mut out = std::collections::HashMap::with_capacity(keys.len());
+        for batch in keys.chunks(FINGERPRINT_BATCH_SIZE) {
+            if batch.is_empty() { continue; }
+            let mut query = String::from("SELECT * FROM content_objects WHERE object_key IN (");
+            for index in 0..batch.len() {
+                if index != 0 { query.push(','); }
+                query.push('?');
+            }
+            query.push(')');
+            let values: Vec<JsValue> = batch.iter()
+                .map(|key| JsValue::from_str(key.as_ref())).collect();
+            let rows = self.statement(&query, &values)?.all().await.map_err(error)?
+                .results::<Reference>().map_err(error)?;
+            for row in rows { out.insert(row.object_key.clone(), row); }
+        }
+        Ok(out)
     }
     async fn read_reference(&self, reference: &Reference) -> Result<Vec<u8>> {
         if reference.size > CAP as u64 || reference.stored_size > CAP as u64 { return Err(error("episode exceeds read cap")); }
@@ -578,7 +718,8 @@ impl ContentStore {
         let token=nonce()?;let results=self.db.batch(vec![self.legacy.open_guard(fence,&token)?,self.statement("UPDATE content_objects SET verified=1 WHERE object_key=? AND blob_key=?",&[key.as_ref().into(),reference.blob_key.into()])?,self.legacy.finish_publication_guard(&token)?]).await.map_err(error)?;crate::d1_repository::ensure_batch_success(&results)
     }
     pub async fn purge_legacy_guarded(&self,key:&ObjectKey,fence:&narou_rs::platform::WriteFence)->Result<u64>{
-        if !fence.prefix.matches(key){return Err(error("legacy purge outside fence"));}if backend(&self.db).await?!=ContentBackend::S3{return Err(error("legacy purge requires S3 cutover"));}
+        if !fence.prefix.matches(key){return Err(error("legacy purge outside fence"));}
+        if backend(&self.db).await?!=ContentBackend::S3{return Err(error("legacy purge requires S3 cutover"));}
         let token=nonce()?;let values=[key.as_ref().into(),key.as_ref().into()];
         let results=self.db.batch(vec![self.legacy.open_guard(fence,&token)?,
             self.statement("INSERT INTO content_deletions(object_key) SELECT ?1 WHERE EXISTS(SELECT 1 FROM content_objects WHERE object_key=?1 AND verified=1) OR EXISTS(SELECT 1 FROM transfer_object_refs WHERE object_key=?1 AND backend IN ('s3','deleted'))",&values[..1])?,
@@ -663,6 +804,56 @@ impl ObjectStore for ContentStore {
         self.legacy.check_open_reader(self.legacy.as_ref(),prefix,lease).await?;
         Ok(stream)
     })}
+    /// バッチまとめ読み: admission 検査と `content_objects` の参照解決を
+    /// まとめ、`read_content_stream_range` と同じ振り分けで各キーを読む。
+    /// 参照ミス時の backend 判定はバッチ内で 1 回だけ行う。
+    fn read_small_leased_many<'a>(&'a self,prefix:&'a narou_rs::platform::ObjectPrefix,lease:&'a narou_rs::platform::GateLease,keys:&'a [ObjectKey],max_bytes:u64)->PlatformFuture<'a,Result<Vec<Option<Vec<u8>>>>>{Box::pin(async move{
+        for key in keys{if !prefix.matches(key){return Err(error("reader outside novel"));}}
+        self.legacy.check_open_reader(self.legacy.as_ref(),prefix,lease).await?;
+        let references=self.references_many(keys).await?;
+        let mut backend_mode:Option<ContentBackend>=None;
+        let mut out=Vec::with_capacity(keys.len());let mut total=0u64;
+        let small_content=|key:&ObjectKey|{
+            if asset_stream::is_private_or_generated(key)||narou_rs::platform::is_transfer_key(key)||!is_content_key(key){return None;}
+            references.get(key.as_ref()).filter(|row|row.stored_size<=narou_rs::platform::staging::ASSET_CHUNK_BYTES as u64&&row.size<=narou_rs::platform::staging::ASSET_CHUNK_BYTES as u64).map(|row|(row.stored_size,row.size))
+        };
+        let mut position=0;
+        while position<keys.len(){
+            let pending=&keys[position..];let key=&pending[0];
+            if small_content(key).is_some(){
+                // Whole small bodies overlap (open, decode, verify and
+                // collect) inside the four-wide window; results are
+                // consumed in input order. The window fits the remaining
+                // budget, except that a lone first body may cross it,
+                // exactly as the sequential loop did.
+                let count=crate::composition::reader_storage::section_window(pending.iter().map(&small_content),max_bytes.saturating_sub(total));
+                let opens=pending[..count].iter().map(|key|{let row=&references[key.as_ref()];async move{match self.verified_content_stream(row.clone()).await{Ok(stream)=>collect_limited(Some(stream),key).await,Err(error)=>Err(error)}}});
+                let mut streams=futures::stream::iter(opens).buffered(4);
+                while let Some(object)=streams.next().await{
+                    let object=object?;
+                    total=total.saturating_add(object.as_ref().map_or(0,|bytes|bytes.len() as u64));out.push(object);position+=1;
+                }
+            }else{
+                let object=if asset_stream::is_private_or_generated(key)||narou_rs::platform::is_transfer_key(key){
+                    collect_limited(self.remote_assets.read_stream_range(key,0..u64::MAX).await?,key).await?
+                }else if !is_content_key(key){
+                    collect_limited(self.legacy.read_stream_range(key,0..u64::MAX).await?,key).await?
+                }else if let Some(row)=references.get(key.as_ref()){
+                    collect_limited(Some(self.verified_content_stream(row.clone()).await?),key).await?
+                }else{
+                    let legacy=key.as_ref().ends_with("/novel.txt")||{
+                        let mode=match backend_mode{Some(mode)=>mode,None=>{let mode=backend(&self.db).await?;backend_mode=Some(mode);mode}};
+                        mode!=ContentBackend::S3
+                    };
+                    if legacy{collect_limited(self.legacy.read_stream_range(key,0..u64::MAX).await?,key).await?}else{None}
+                };
+                total=total.saturating_add(object.as_ref().map_or(0,|bytes|bytes.len() as u64));out.push(object);position+=1;
+            }
+            if total>=max_bytes{break;}
+        }
+        self.legacy.check_open_reader(self.legacy.as_ref(),prefix,lease).await?;
+        Ok(out)
+    })}
 
     fn stat<'a>(&'a self,key:&'a ObjectKey) -> PlatformFuture<'a,Result<Option<ObjectMetadata>>> {
         Box::pin(async move {
@@ -728,24 +919,36 @@ impl ObjectStore for ContentStore {
                 // read has already checked each blob's decoded SHA-256.
                 let rows = self.statement(&query, &values)?.all().await.map_err(error)?
                     .results::<FingerprintRow>().map_err(error)?;
-                for fingerprint in batch {
-                    if let Ok(index) = rows.binary_search_by(|row| {
-                        row.object_key.as_str().cmp(fingerprint.key.as_ref())
-                    }) {
+                let lookup = |f: &ObjectFingerprint| rows.binary_search_by(|row| {
+                    row.object_key.as_str().cmp(f.key.as_ref())
+                });
+                let mut pending = batch;
+                while let Some(fingerprint) = pending.first() {
+                    if let Ok(index) = lookup(fingerprint) {
                         let mut expected = [0u8; 64];
                         hex::encode_to_slice(fingerprint.sha256.as_slice(), &mut expected).map_err(error)?;
                         if rows[index].sha256.as_bytes() != expected {
                             return Ok(Some(ObjectFingerprintMismatch::Changed(&fingerprint.key)));
                         }
+                        pending = &pending[1..];
                     } else {
-                        // Missing refs can still be legacy D1 content during
-                        // migration. Keep the existing backend/fallback rules.
-                        let Some(bytes) = reader.read_small(&fingerprint.key).await? else {
-                            return Ok(Some(ObjectFingerprintMismatch::Missing(&fingerprint.key)));
-                        };
-                        if <[u8; 32]>::from(Sha256::digest(&bytes)) != fingerprint.sha256 {
-                            return Ok(Some(ObjectFingerprintMismatch::Changed(&fingerprint.key)));
+                        // Re-read mutable D1 bytes through the original lease.
+                        // Never include a following immutable S3 row in this run.
+                        let n = pending.iter().take_while(|f| lookup(f).is_err()).count();
+                        let values = reader.read_fingerprint_prefix(&pending[..n]).await?;
+                        if values.is_empty() || values.len() > n {
+                            return Err(error("invalid fingerprint read prefix"));
                         }
+                        let len = values.len();
+                        for (item, bytes) in pending.iter().zip(values) {
+                            let Some(bytes) = bytes else {
+                                return Ok(Some(ObjectFingerprintMismatch::Missing(&item.key)));
+                            };
+                            if <[u8; 32]>::from(Sha256::digest(&bytes)) != item.sha256 {
+                                return Ok(Some(ObjectFingerprintMismatch::Changed(&item.key)));
+                            }
+                        }
+                        pending = &pending[len..];
                     }
                 }
                 position += count;

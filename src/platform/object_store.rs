@@ -267,6 +267,17 @@ pub enum ObjectFingerprintMismatch<'a> {
 /// Verification must retain the caller's original admission and lease.
 pub trait ObjectFingerprintReader: PlatformService {
     fn read_small<'a>(&'a mut self, key: &'a ObjectKey) -> PlatformFuture<'a, Result<Option<Vec<u8>>>>;
+
+    /// Read a nonempty prefix of a run without immutable digests. The caller
+    /// consumes only the returned prefix. Ordinary readers keep one-at-a-time I/O.
+    fn read_fingerprint_prefix<'a>(
+        &'a mut self, run: &'a [ObjectFingerprint],
+    ) -> PlatformFuture<'a, Result<Vec<Option<Vec<u8>>>>> {
+        Box::pin(async move {
+            let Some(first) = run.first() else { return Ok(Vec::new()) };
+            Ok(vec![self.read_small(&first.key).await?])
+        })
+    }
 }
 
 /// Blob store for bounded control objects.
@@ -276,9 +287,61 @@ pub trait ObjectFingerprintReader: PlatformService {
 pub trait ObjectStore: PlatformService {
     fn access_fence(&self) -> Option<&dyn super::NovelAccessFence> { None }
 
+    /// Preferred key count for a bounded, optimized leased batch. Stores
+    /// without the fast path keep their existing snapshot and control reads.
+    fn leased_read_batch_hint(&self) -> Option<usize> { None }
+
     fn read_stream_leased<'a>(&'a self, prefix: &'a ObjectPrefix, lease: &'a super::GateLease, key: &'a ObjectKey, range: std::ops::Range<u64>) -> PlatformFuture<'a, Result<Option<AssetStream>>> {
         let _ = (prefix, lease, key, range);
         Box::pin(async { Err(NarouError::Platform("leased content reads unsupported".into())) })
+    }
+    /// Bounded multi-object read under the caller's admitted lease.
+    ///
+    /// The default issues [`Self::read_stream_leased`] per key and keeps the
+    /// same admission checks; stores backed by per-request admission may
+    /// override to amortize lease checks and metadata lookups across the
+    /// batch. The result is a PREFIX of `keys` in input order (each element
+    /// is `None` when the object does not exist): implementations stop once
+    /// `max_bytes` of content was collected, so a caller must advance only by
+    /// the returned count. A non-empty `keys` always yields at least one
+    /// entry — an empty result is an implementation bug.
+    fn read_small_leased_many<'a>(
+        &'a self,
+        prefix: &'a ObjectPrefix,
+        lease: &'a super::GateLease,
+        keys: &'a [ObjectKey],
+        max_bytes: u64,
+    ) -> PlatformFuture<'a, Result<Vec<Option<Vec<u8>>>>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(keys.len());
+            let mut total = 0u64;
+            for key in keys {
+                let object = match self.read_stream_leased(prefix, lease, key, 0..u64::MAX).await? {
+                    Some(stream) => {
+                        let mut stream = stream;
+                        let mut bytes = Vec::new();
+                        while let Some(chunk) = stream.next().await {
+                            let chunk = chunk?;
+                            if (bytes.len() as u64).saturating_add(chunk.len() as u64) > super::SMALL_CAP {
+                                return Err(NarouError::Platform(format!(
+                                    "control object exceeds {} bytes: {key}",
+                                    super::SMALL_CAP
+                                )));
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Some(bytes)
+                    }
+                    None => None,
+                };
+                total = total.saturating_add(object.as_ref().map_or(0, |bytes| bytes.len() as u64));
+                out.push(object);
+                if total >= max_bytes {
+                    break;
+                }
+            }
+            Ok(out)
+        })
     }
     /// Filesystem path backing `key`, when the store keeps each object as a
     /// real file a snapshot can hardlink. Remote/object-backed stores return

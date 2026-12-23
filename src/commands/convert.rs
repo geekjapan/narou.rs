@@ -163,9 +163,16 @@ pub fn cmd_convert(options: ConvertOptions<'_>) -> i32 {
                 continue;
             }
 
-            let Some(id) = resolve_target_to_id(target) else {
-                sink.emit(Stream::Stdout, &messages::target_missing(target));
-                continue;
+            let id = match resolve_target_to_id(target) {
+                Ok(Some(id)) => id,
+                Ok(None) => {
+                    sink.emit(Stream::Stdout, &messages::target_missing(target));
+                    continue;
+                }
+                Err(error) => {
+                    sink.emit(Stream::Stdout, &messages::indented_error(error));
+                    continue;
+                }
             };
             let write = match conversion_origin(id) {
                 Ok(write) => write,
@@ -948,7 +955,15 @@ fn create_ibunko_epub_output(
         return Ok(None);
     }
 
+    // An ordered ebook conversion leaves a private `<base>.ordered.txt`
+    // next to the canonical txt; the side EPUB must follow the same order.
+    let ordered_txt_path = primary_output_path.with_extension("ordered.txt");
     let txt_path = primary_output_path.with_extension("txt");
+    if ordered_txt_path.is_file() {
+        // The source text has already been published. Only the private copy
+        // is used here, and its stem determines the side EPUB filename.
+        std::fs::rename(ordered_txt_path, &txt_path).map_err(|error| error.to_string())?;
+    }
     if !txt_path.exists() {
         return Ok(None);
     }

@@ -55,7 +55,7 @@ narou_rs は、日本の Web 小説を取得・管理・変換する CLI / Web U
 
 [上流の GitHub Releases](https://github.com/Rumia-Channel/narou.rs/releases) から利用環境に合う配布 zip をダウンロードし、任意の場所に展開してください。
 
-配布 zip はプラットフォームごとに GPL 版（AozoraEpub3_Lite 組込み）と通常版（外部 AozoraEpub3）の 2 種類があります。`narou_rs_win_x64-GPL.zip` のように `-GPL` が付くのが GPL 版、付かないのが通常版です。GPL 版は EPUB 変換を組み込みの AozoraEpub3_Lite (GPL-3.0) で実行するため外部ツールなしで使えますが、配布物全体が GPL-3.0 の扱いになります。通常版は BSD-2-Clause で、EPUB 変換には別途 AozoraEpub3 が必要です。
+配布 zip はプラットフォームごとに GPL 版（AozoraEpub3_Lite 組込み）と通常版（外部 AozoraEpub3）の 2 種類があります。`narou_rs_win_x64-GPL.zip` のように `-GPL` が付くのが GPL 版、付かないのが通常版です。GPL 版は EPUB 変換を組み込みの AozoraEpub3_Lite (GPL-3.0) で実行するため外部ツールなしで使えます。GPL 版にはブラウザで本文変換から EPUB 構築まで行う GPL の `epub_wasm`（AozoraEpub3_Lite + 本文コンバーター wasm）も埋め込まれ、`/assets/epub-wasm/*` から配信されます（Native のブラウザ変換 plan API は現状 Worker 専用で、標準/非GPL版には `epub_wasm` を含めません）。配布物全体が GPL-3.0 の扱いになります。ブラウザでの EPUB 作成 (Worker の plan API) は Web UI の「設定 → Global」の `convert.browser-epub` で ON/OFF できます (既定 ON)。通常版は BSD-2-Clause で、EPUB 変換には別途 AozoraEpub3 が必要です。
 
 配布 zip は `narou/` ディレクトリをルートに持つ構成です。実行に必要なファイルはその中にまとまっています。
 
@@ -134,7 +134,7 @@ cargo local-build         # 通常版
 
 `cargo local-build` は上記の配布 zip と同じ構成で、実行ファイルと必要なデータをリポジトリ直下の `narou/` に配置します。FumiLoom を使う場合は CLI を別途インストールしてください。
 
-未指定の場合は従来どおり通常版をビルドし、コピーレフト条項を含まない `Third-Party-License-non-GPL.md` を `Third-Party-License.md` として同梱します。`--gpl` を指定すると本体を `lite` feature 付きでビルドし、GPL 版の `Third-Party-License.md` を同梱します。いずれの場合も同じ `narou/` フォルダを再生成し、`--locked` や `--target <triple>` と併用可能です。
+未指定の場合は従来どおり通常版をビルドし、コピーレフト条項を含まない `Third-Party-License-non-GPL.md` を `Third-Party-License.md` として同梱します。`--gpl` を指定すると本体を `lite` feature 付きでビルドし、GPL 版の `Third-Party-License.md` と GPL の `epub_wasm`（ブラウザ EPUB 変換 wasm）を本体へ埋め込んで同梱します（`wasm32-unknown-unknown` ターゲットと Node.js が必要です）。いずれの場合も同じ `narou/` フォルダを再生成し、`--locked` や `--target <triple>` と併用可能です。
 
 実行ファイルのあるフォルダ（`target/debug/` または `narou/`）を `PATH` に追加し、別の小説管理用フォルダで `narou_rs init` を実行してください。FumiLoom や Rust の内蔵エンジンを使う場合、AozoraEpub3 の場所は空欄のまま Enter でスキップできます。
 
@@ -208,7 +208,7 @@ narou_rs web
 | `export` / `import` | ポータブル ZIP での作品持ち出し・取り込み (Rust 拡張) |
 | `login` | ログイン Cookie の取り込み・管理 (Rust 拡張) |
 | `illust` | 挿絵キャッシュのメンテナンス (Rust 拡張) |
-| `db` | SQLite 管理データの保守 (verify / export-yaml / vacuum。Rust 拡張) |
+| `db` | SQLite 管理データと本文データの保守 (verify / export-yaml / vacuum / repair-freeze / repair-sections。Rust 拡張) |
 | `api` | 外部公開 API の Bearer トークン管理 (Rust 拡張) |
 
 コマンドは narou.rb と同じ短縮規則（先頭 1〜2 文字）で呼べます。`w` / `we` は `web`、`s` / `se` は `setting` に解決されます。

@@ -63,6 +63,7 @@ pub async fn run_scheduled_plan(event: ScheduledEvent, env: &Env) -> Result<()> 
     if let Some(error) = &creation_error { console_warn!("creation reservation recovery failed: {error}"); }
     // Keep ordinary planning available, but never report a failed collector
     // invocation as successful after logging it.
+    let repair = plan_body_repair(&runtime).await;
     let planned = plan_auto_update(&runtime, event.schedule() as u64).await;
     // A delivery while cron owns the permit is ACKed back into durable waiting.
     // Even a failed plan must release capacity before waking those conversions.
@@ -73,7 +74,7 @@ pub async fn run_scheduled_plan(event: ScheduledEvent, env: &Env) -> Result<()> 
         (None, Some(error), _, _) | (None, None, Some(error), _) | (None, None, None, Some(error)) => Some(error),
         (None, None, None, None) => None,
     };
-    match planned.and(dispatched) {
+    match repair.and(planned).and(dispatched) {
         Err(error) => Err(error),
         Ok(()) => match collector_error {
             Some(error) => Err(error),
@@ -160,12 +161,9 @@ const STUCK_GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
 /// この reaper は毎分の cron で、バックオフ予定時刻 (`lease_until`) または
 /// 更新時刻から `STUCK_GRACE` 経っても進んでいないアクティブ行を拾い、
 ///
-/// - `retryable` でリトライ枠を使い切った行 (`attempts >= max_retries`) は
-///   再投入しても次の失敗で即枯渇するだけなので、その場で `permanent` に
-///   確定する (consumer と同じ `queue_failed` イベントを出す)。
-/// - それ以外の行は新しい v2 envelope を Queue に再送する。新しい
-///   メッセージは `max_retries` の配信予算を持ち直すので、以後は通常の
-///   claim/retry 経路に復帰する。
+/// - `attempts > max_retries` の retryable または復旧枠を使い切った行を終端化。
+/// - それ以外は再配信待ちに戻す。直列の変換キューは実行中の行か、
+///   実行中がないときの配信予定先頭だけが対象。後続の待ち時間は消失ではない。
 ///
 /// 再送前の `touch_for_reenqueue` CAS と finalize の CAS が、生存している
 /// 配信 (claim 済み) や並行 cron とのレースを排除する。
@@ -259,6 +257,64 @@ async fn reap_one(
         job.status
     );
     Ok(true)
+}
+
+/// Scan one bounded page under its own planner lease, independent of
+/// ordinary auto-update. The durable queue owns retries after admission.
+pub async fn plan_body_repair(runtime: &WorkerRuntime) -> Result<()> {
+    use narou_rs::application::CheckpointState;
+    use narou_rs::downloader::site_setting::{site_repair_generation, needs_automatic_site_repair};
+
+    const PAGE_SIZE: usize = 16;
+    let sites = runtime.site_settings();
+    let generation = site_repair_generation(sites);
+    if generation == 0 {
+        return Ok(());
+    }
+    let storage = crate::ledger::D1SchedulerCheckpoint::body_repair(runtime.write_db().clone());
+    let current = storage.load().await?;
+    if current.generation > generation
+        || (current.generation == generation && current.state == CheckpointState::Done)
+    {
+        return Ok(());
+    }
+    if runtime.ledger.active_job_count().await? >= PAGE_SIZE * 2 {
+        return Ok(());
+    }
+    let now = runtime.now_rfc3339();
+    let claim = if current.state == CheckpointState::Running {
+        storage.claim_running_probe(&now).await?
+    } else {
+        storage.claim_new_generation(current.generation, generation, &now).await?
+    };
+    let CheckpointClaim::Claimed(mut checkpoint) = claim else { return Ok(()); };
+    let token = checkpoint.planner_token.clone().ok_or_else(|| {
+        NarouError::Platform("claimed body repair checkpoint has no planner token".into())
+    })?;
+    let ids = runtime.novels.scan_ids(
+        &NovelFilter::all(), checkpoint.cursor.map(NovelId), PAGE_SIZE,
+    ).await?;
+    let frozen = runtime.freeze.frozen_ids().await?;
+    let records = runtime.novels.get_many_current(&ids).await?;
+    let plans: Vec<_> = records.into_iter().flatten()
+        .filter(|record| !frozen.contains(&record.id) && needs_automatic_site_repair(sites, record))
+        .map(|record| JobPlan {
+            kind: JobKind::Update,
+            target: JobTarget::Id(NovelId(record.id)),
+            options: Vec::new(),
+        })
+        .collect();
+    // Explicit blocked outcomes (e.g. frozen after planning) are terminal
+    // for that job, not a reason to stall or re-enqueue the whole page.
+    runtime.enqueue_batch(&plans).await?;
+    if ids.len() < PAGE_SIZE {
+        checkpoint = checkpoint.finish(&runtime.now_rfc3339());
+    } else if let Some(last) = ids.last() {
+        checkpoint = checkpoint.advance(last.0);
+        checkpoint.planner_lease_until = None;
+        checkpoint.planner_token = None;
+    }
+    storage.save_owned(&checkpoint, &token).await
 }
 
 /// Plan + enqueue one bounded auto-update page.

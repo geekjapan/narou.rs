@@ -64,6 +64,13 @@ impl ConvertedText {
         Self { key: stage.key, size: stage.size, sha256: stage.sha256, assets }
     }
 
+    /// Rebuild a replay handle from an immutable snapshot the caller has already
+    /// pinned (for example a server-issued browser conversion plan). `read_stream`
+    /// still checks the decoded size and SHA-256 on every replay.
+    pub fn from_snapshot(assets: Arc<dyn AssetStore>, key: ObjectKey, size: u64, sha256: String) -> Self {
+        Self { key, size, sha256, assets }
+    }
+
     /// Freeze a cached `novel.txt` using a single streamed read, not a second
     /// read of its mutable key during the EPUB output pass.
     pub async fn from_stored(
@@ -184,6 +191,37 @@ async fn rendered_sections_stream(
             }
         },
     ))
+}
+
+/// Browser/Worker source conversion: render converted Aozora text from a
+/// fully materialized TOC and ordered sections using the exact same converter
+/// pipeline as the Worker's `ConvertService` (which also serves as the cached
+/// lane's fallback for uncached text, custom order and virtual books).
+///
+/// `settings` must already contain replace patterns resolved from the novel's
+/// `replace.txt` and local settings (`NovelSettings::from_sources`).
+/// `converter_yaml` is the raw per-novel `converter.yaml` text.
+pub async fn render_epub_source_stream(
+    toc: crate::downloader::TocFile,
+    sections: Vec<crate::downloader::SectionFile>,
+    record: crate::db::NovelRecord,
+    settings: NovelSettings,
+    converter_yaml: Option<String>,
+) -> Result<AssetStream> {
+    let toc_object = TocObject {
+        title: toc.title.clone(),
+        author: toc.author.clone(),
+        toc_url: toc.toc_url.clone(),
+        story: toc.story.clone(),
+        subtitles: toc.subtitles.clone(),
+        novel_type: toc.novel_type,
+    };
+    let user_converter = converter_yaml
+        .as_deref()
+        .and_then(|yaml| UserConverter::from_yaml(yaml, &settings.title_for_output(&record.title)));
+    let converter = NovelConverter::build(settings, user_converter, None);
+    let source: SectionStream = Box::pin(futures::stream::iter(sections.into_iter().map(Ok)));
+    Ok(rendered_sections_stream(converter, toc_object, source, &record).await)
 }
 
 /// 1 件の変換結果。native `cmd_convert` の per-target 分岐
@@ -359,6 +397,21 @@ impl ConvertService {
         self.convert_inner(access, record, false, None).await
     }
 
+    /// Reorder a metadata snapshot, never the stored TOC or cached plain text.
+    pub async fn convert_ordered_epub(
+        &self, access: &mut NovelAccess, record: &NovelRecord, order: &super::epub_order::SavedOrder,
+    ) -> Result<ConvertedNovel> {
+        let keys = NovelObjectKeys::new(&record.sitename, &record.file_title, record.use_subdirectory)?;
+        let persistence = PersistenceService::new(self.objects.clone());
+        let lease = access.ensure_read().await?;
+        let mut toc = persistence.load_toc(lease, &keys).await?
+            .ok_or_else(|| NarouError::NotFound(keys.toc().to_string()))?;
+        let sections = persistence.stream_reordered_snapshot(lease.clone(), keys, &mut toc, |subtitles| {
+            order.apply(record.id, subtitles, |_, _| {});
+        });
+        self.convert_source(access, record, toc, sections, false).await
+    }
+
     /// Convert an owned, ordered source (including virtual-book members).
     /// The source must report generation/hash changes as errors before EOF.
     pub async fn convert_source(
@@ -405,16 +458,8 @@ impl ConvertService {
                 })
             }
         };
-        let replace_key = keys.replace();
         let (inputs, local_settings) = futures::join!(
-            async {
-                let lease = access.ensure_read().await?;
-                let ini = self.load_ini(lease, &keys).await?;
-                let replacement = self.read_text(lease, &replace_key).await?;
-                let converter_key = ObjectKey::try_new(format!("{}/converter.yaml", keys.prefix()))?;
-                let yaml = self.read_text(lease, &converter_key).await?;
-                Ok::<_, NarouError>((ini, replacement, yaml))
-            },
+            async { Self::conversion_inputs(access.ensure_read().await?, &keys).await },
             self.settings.load(SettingScope::Local),
         );
         let (toc, sections) = source?;
@@ -499,22 +544,33 @@ impl ConvertService {
         Ok(ConvertedNovel { source, output, settings: result_settings })
     }
 
-    async fn load_ini(&self, lease: &mut NovelReadLease, keys: &NovelObjectKeys) -> Result<IniData> {
-        Ok(match lease.read_small(&keys.setting()).await? {
-            Some(bytes) => IniData::load(&String::from_utf8_lossy(&bytes)),
-            None => IniData::new(),
-        })
-    }
-
-    async fn read_text(
-        &self,
+    async fn conversion_inputs(
         lease: &mut NovelReadLease,
-        key: &crate::platform::ObjectKey,
-    ) -> Result<Option<String>> {
-        Ok(lease
-            .read_small(key)
-            .await?
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+        keys: &NovelObjectKeys,
+    ) -> Result<(IniData, Option<String>, Option<String>)> {
+        let controls = [keys.setting(), keys.replace(),
+            ObjectKey::try_new(format!("{}/converter.yaml", keys.prefix()))?];
+        // Share admission checks and transfer resolution. Stop prefetch after
+        // one chunk and read any unreturned suffix under the original lease.
+        let mut ready = if lease.leased_read_batch_hint().is_some_and(|n| n >= controls.len()) {
+            lease.read_small_many(&controls, crate::platform::staging::ASSET_CHUNK_BYTES as u64).await?
+        } else {
+            Vec::new()
+        }.into_iter();
+        let ini = match ready.next() {
+            Some(bytes) => bytes,
+            None => lease.read_small(&controls[0]).await?,
+        }.map_or_else(IniData::new, |bytes| IniData::load(&String::from_utf8_lossy(&bytes)));
+        let mut text = [None, None];
+        for (slot, key) in text.iter_mut().zip(&controls[1..]) {
+            let bytes = match ready.next() {
+                Some(bytes) => bytes,
+                None => lease.read_small(key).await?,
+            };
+            *slot = bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        }
+        let [replacement, yaml] = text;
+        Ok((ini, replacement, yaml))
     }
 }
 
@@ -644,6 +700,7 @@ mod tests {
 
     #[test]
     fn streamed_conversion_preserves_complete_section_regex_and_native_bytes() {
+        let _state = crate::test_support::global_state_guard();
         let body = format!(
             "{}跨ぎ開始\n跨ぎ終わり\n漢字《かんじ》",
             "あ".repeat((CONVERTED_TEXT_CHUNK_BYTES - 7) / 3),

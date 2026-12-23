@@ -101,6 +101,7 @@ narou.rb WEB UI と Rust版 WEB UI の要素・動作・レイアウトの互換
 | 5 | `#action-option-virtual-add` | 選択した作品をバーチャル小説にまとめる... | ✅ |
 | 6 | `#action-option-virtual-append` | 選択した作品をバーチャル小説に追加... | ✅ |
 | 7 | `#action-option-virtual-order` | バーチャル小説の順序を変更... | ✅ |
+| 7a | `#action-option-epub-order` | 選択した作品のEPUB話順を変更...（1 作品を選択し、ドラッグ・上下ボタン・移動先番号で並べ替えて保存。メンバーをまたいで移動可。新着は末尾。「掲載順に戻す」で解除。既存の EPUB は再生成が必要） | ✅ |
 | 8 | `#action-option-virtual-convert` | バーチャル小説を変換... | ✅ |
 | 9 | `#action-option-virtual-remove` | バーチャル小説を削除... | ✅ |
 | — | divider | — | ✅ |
@@ -135,13 +136,16 @@ narou.rb WEB UI と Rust版 WEB UI の要素・動作・レイアウトの互換
 | クリアボタン | `#myFilter-clear` (.glyphicon-remove-circle) | `#filter-clear` (×) | ✅ |
 | placeholder | "Filter" | "Filter" | ✅ |
 | タグフィルタ構文 | `tag:xxx` | `tag:xxx` | ✅ |
-| URL / Nコード / 数値ID 検索 | — | 貼り付けた URL (`https://ncode.syosetu.com/n0421du/`)、Nコード (`n0421du`)、URL 末尾の数値 ID (`16818093093698047858`)、レコード ID (`3`) | ✅ |
+| URL / Nコード / 数値ID 検索 | — | 貼り付けた URL (`https://ncode.syosetu.com/n0421du/`)、Nコード (`n0421du`)、URL 末尾の数値 ID (`16818093093698047858`)、レコード ID (`3`)。バーチャル小説の行は所属メンバーの Nコードにも一致 | ✅ |
 
 一致規則はサーバ側の検索 (`/api/list` の `search[value]`) と同じで、URL は
 レコードの `toc_url` に対する部分一致（末尾 `/` は無視）、Nコードは
 `ncode` の部分一致または `toc_url` 最終セグメントとの完全一致、数値 ID は
 レコード ID との完全一致。`-`/`^`/`!` の否定、`|` の OR、`tag:` / `author:` /
 `site:` / `title:` / `status:` / `id:` のフィールド指定も同じ入力欄で使える。
+バーチャル小説の行は、自身のタイトル等に加えて構成メンバーの `ncode` の
+部分一致でも検索できる（`/api/list` の各仮想行が `virtual_member_ncodes` を返し、
+クライアント側フィルターとサーバ側 `search[value]` の両方で同じ規則を使う）。
 
 ---
 
